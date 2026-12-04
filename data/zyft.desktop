@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ZYFT
+GenericName=File Manager
+Comment=Fast, lightweight file manager
+Exec=zyft %F
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;GTK;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=dev.zyft.Zyft
+Keywords=files;folders;browser;explorer;

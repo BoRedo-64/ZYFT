@@ -1,0 +1,877 @@
+//! The file view: a `ColumnView` list (Name with icon, Size, Modified) or
+//! a `GridView` of big icons, sharing one selection model. Only the visible
+//! one has the model, so the other costs nothing.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gtk::prelude::*;
+use gtk::{gio, glib, pango};
+
+use super::model;
+use crate::thumbs::Thumbs;
+
+/// List icons smaller than this show the type icon, not a thumbnail.
+const LIST_THUMB_MIN: i32 = 32;
+
+/// How the folder is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    #[default]
+    List,
+    Grid,
+}
+
+impl ViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::List => "list",
+            ViewMode::Grid => "grid",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "list" => Some(ViewMode::List),
+            "grid" => Some(ViewMode::Grid),
+            _ => None,
+        }
+    }
+}
+
+/// Zoom levels: icon size (and font scale / cell width) per step.
+const LIST_ICON: [i32; 5] = [16, 24, 32, 48, 64];
+const LIST_FONT: [f32; 5] = [1.0, 1.1, 1.2, 1.35, 1.5];
+const GRID_ICON: [i32; 5] = [48, 64, 96, 128, 192];
+const GRID_WIDTH: [i32; 5] = [96, 112, 136, 168, 232];
+pub const MAX_ZOOM: u8 = 4;
+pub const DEFAULT_LIST_ZOOM: u8 = 0;
+pub const DEFAULT_GRID_ZOOM: u8 = 1;
+const GRID_CELL: &str = "zyft-grid-cell";
+
+#[derive(Clone)]
+pub struct FileList {
+    pub column_view: gtk::ColumnView,
+    pub grid_view: gtk::GridView,
+    /// Holds both views; the one to add controllers and popovers to.
+    pub widget: gtk::Stack,
+    list_scroll: gtk::ScrolledWindow,
+    grid_scroll: gtk::ScrolledWindow,
+    mode: Rc<Cell<ViewMode>>,
+    selection: Rc<RefCell<Option<gtk::SelectionModel>>>,
+    list_zoom: Rc<Cell<u8>>,
+    grid_zoom: Rc<Cell<u8>>,
+    /// Set when the user scrolls or uses the keyboard in the list since the
+    /// current folder started loading.
+    user_moved: Rc<Cell<bool>>,
+    hub: RowRefreshHub,
+    drag_files: DragFiles,
+    /// Name cell (list) or icon cell (grid) widget -> its list item, to
+    /// find the row under the keyboard cursor (GTK has no public getter).
+    name_cells: NameCells,
+}
+
+type NameCells = Rc<RefCell<HashMap<gtk::Widget, glib::WeakRef<gtk::ListItem>>>>;
+/// Files to drag when a drag starts on the item at a position.
+type DragFiles = Rc<RefCell<Option<Box<dyn Fn(u32) -> Vec<gio::File>>>>>;
+
+impl FileList {
+    /// Builds the view without a model; call `set_model` once the
+    /// `FileModel` (which needs `column_view.sorter()`) exists.
+    pub fn new(mode: ViewMode, list_zoom: u8, grid_zoom: u8) -> Self {
+        let list_zoom = Rc::new(Cell::new(list_zoom.min(MAX_ZOOM)));
+        let grid_zoom = Rc::new(Cell::new(grid_zoom.min(MAX_ZOOM)));
+        let column_view = gtk::ColumnView::builder()
+            .show_column_separators(false)
+            .show_row_separators(false)
+            .reorderable(false)
+            .build();
+        column_view.add_css_class("data-table");
+        let hub = RowRefreshHub::new();
+        let name_cells: NameCells = Rc::default();
+        let thumbs = {
+            let hub = hub.clone();
+            Thumbs::new(move |info| hub.announce(info))
+        };
+        let drag_files: DragFiles = Rc::default();
+
+        let name_col = gtk::ColumnViewColumn::builder()
+            .title("Name")
+            .factory(&name_factory(&hub, &name_cells, &list_zoom, &thumbs, &drag_files))
+            .sorter(&model::name_sorter())
+            .expand(true)
+            .resizable(true)
+            .build();
+        let size_col = gtk::ColumnViewColumn::builder()
+            .title("Size")
+            .factory(&label_factory(&hub, 1.0, |info, _| size_text(info)))
+            .sorter(&model::size_sorter())
+            .fixed_width(90)
+            .resizable(true)
+            .build();
+        let modified_col = gtk::ColumnViewColumn::builder()
+            .title("Modified")
+            .factory(&label_factory(&hub, 0.0, |info, now| {
+                match (info.modification_date_time(), now) {
+                    (Some(mtime), Some(now)) => {
+                        model::format_modified(&mtime.to_local().unwrap_or(mtime), now)
+                    }
+                    _ => String::new(),
+                }
+            }))
+            .sorter(&model::modified_sorter())
+            .fixed_width(120)
+            .resizable(true)
+            .build();
+
+        // Only while searching: the folder each result is in.
+        let location_col = gtk::ColumnViewColumn::builder()
+            .title("Location")
+            .factory(&label_factory(&hub, 0.0, |info, _| {
+                info.attribute_string(crate::search::LOCATION_ATTR)
+                    .map(|l| {
+                        if l.is_empty() {
+                            ".".to_owned()
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .unwrap_or_default()
+            }))
+            .fixed_width(200)
+            .resizable(true)
+            .visible(false)
+            .build();
+
+        column_view.append_column(&name_col);
+        column_view.append_column(&location_col);
+        column_view.append_column(&size_col);
+        column_view.append_column(&modified_col);
+        column_view.sort_by_column(Some(&name_col), gtk::SortType::Ascending);
+
+        // Scrolls sideways when the columns are wider than the window
+        // (narrow tiles, big zoom) instead of forcing the window wider.
+        let list_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&column_view)
+            .build();
+
+        let grid_view = gtk::GridView::builder()
+            .factory(&grid_factory(&hub, &name_cells, &grid_zoom, &thumbs, &drag_files))
+            .max_columns(64)
+            .enable_rubberband(true)
+            .build();
+        // Drag a box to select several items.
+        column_view.set_enable_rubberband(true);
+        let grid_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&grid_view)
+            .build();
+
+        let widget = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::None)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        widget.add_named(&list_scroll, Some(ViewMode::List.as_str()));
+        widget.add_named(&grid_scroll, Some(ViewMode::Grid.as_str()));
+        widget.set_visible_child_name(mode.as_str());
+
+        // Any wheel/touchpad scroll, scrollbar click or key press in the view
+        // counts as the user taking over the scroll position.
+        let user_moved = Rc::new(Cell::new(false));
+        for scroll in [&list_scroll, &grid_scroll] {
+            let scroll_ctl =
+                gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+            scroll_ctl.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let moved = user_moved.clone();
+            scroll_ctl.connect_scroll(move |_, _, _| {
+                moved.set(true);
+                glib::Propagation::Proceed
+            });
+            scroll.add_controller(scroll_ctl);
+
+            let bar_click = gtk::GestureClick::new();
+            bar_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let moved = user_moved.clone();
+            bar_click.connect_pressed(move |_, _, _, _| moved.set(true));
+            scroll.vscrollbar().add_controller(bar_click);
+        }
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let moved = user_moved.clone();
+        keys.connect_key_pressed(move |_, _, _, _| {
+            moved.set(true);
+            glib::Propagation::Proceed
+        });
+        widget.add_controller(keys);
+
+        // Box selection, like Nautilus: items inside the box light up (and
+        // go dark again when the box leaves them) while dragging. GTK marks
+        // them :active during the drag and selects them on release; the
+        // theme does not draw that state, so `ensure_rubberband_css` does.
+        // A plain click on empty space clears the selection first, so a new
+        // box does not show the old selection meanwhile.
+        let press = gtk::GestureClick::builder()
+            .button(gtk::gdk::BUTTON_PRIMARY)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let selection: Rc<RefCell<Option<gtk::SelectionModel>>> = Rc::default();
+        let (stack, sel) = (widget.clone(), selection.clone());
+        press.connect_pressed(move |gesture, _, x, y| {
+            ensure_rubberband_css();
+            let state = gesture.current_event_state();
+            let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+            if !state.intersects(modifiers) && on_empty_space(&stack, x, y) {
+                if let Some(model) = sel.borrow().as_ref() {
+                    model.unselect_all();
+                }
+            }
+        });
+        widget.add_controller(press);
+
+        let this = Self {
+            column_view,
+            grid_view,
+            widget,
+            list_scroll,
+            grid_scroll,
+            mode: Rc::new(Cell::new(mode)),
+            selection,
+            list_zoom,
+            grid_zoom,
+            user_moved,
+            hub,
+            drag_files,
+            name_cells,
+        };
+        this.apply_list_font();
+        this
+    }
+
+    pub fn mode(&self) -> ViewMode {
+        self.mode.get()
+    }
+
+    /// Shows the folder as a list or as icons. The selection is kept.
+    pub fn set_mode(&self, mode: ViewMode) {
+        if self.mode.replace(mode) == mode {
+            return;
+        }
+        let model = self.selection.borrow().clone();
+        match mode {
+            ViewMode::List => {
+                self.grid_view.set_model(None::<&gtk::SelectionModel>);
+                self.column_view.set_model(model.as_ref());
+            }
+            ViewMode::Grid => {
+                self.column_view.set_model(None::<&gtk::SelectionModel>);
+                self.grid_view.set_model(model.as_ref());
+            }
+        }
+        self.widget.set_visible_child_name(mode.as_str());
+    }
+
+    /// The visible view widget.
+    pub fn active(&self) -> gtk::Widget {
+        match self.mode.get() {
+            ViewMode::List => self.column_view.clone().upcast(),
+            ViewMode::Grid => self.grid_view.clone().upcast(),
+        }
+    }
+
+    /// `files(pos)` gives the files to drag when a drag starts on the item
+    /// at `pos` (it may change the selection first).
+    pub fn set_drag_files(&self, files: impl Fn(u32) -> Vec<gio::File> + 'static) {
+        self.drag_files.replace(Some(Box::new(files)));
+    }
+
+    /// Adds a controller made by `make` to each view (list and grid), for
+    /// keys the views would otherwise handle before their container.
+    pub fn add_view_controller<C: IsA<gtk::EventController>>(&self, make: impl Fn() -> C) {
+        self.column_view.add_controller(make());
+        self.grid_view.add_controller(make());
+    }
+
+    pub fn grab_focus(&self) -> bool {
+        self.active().grab_focus()
+    }
+
+    /// True if `widget` is the view or inside it.
+    pub fn contains(&self, widget: &gtk::Widget) -> bool {
+        widget == self.widget.upcast_ref::<gtk::Widget>() || widget.is_ancestor(&self.widget)
+    }
+
+    pub fn scroll_to(&self, pos: u32, flags: gtk::ListScrollFlags) {
+        match self.mode.get() {
+            ViewMode::List => self.column_view.scroll_to(pos, None, flags, None),
+            ViewMode::Grid => self.grid_view.scroll_to(pos, flags, None),
+        }
+    }
+
+    /// Double click or Enter on an item, in either view.
+    pub fn connect_activate(&self, f: impl Fn(u32) + 'static) {
+        let f = Rc::new(f);
+        let g = f.clone();
+        self.column_view.connect_activate(move |_, pos| g(pos));
+        self.grid_view.connect_activate(move |_, pos| f(pos));
+    }
+
+    /// Shows the Location column (search results).
+    pub fn set_location_column(&self, visible: bool) {
+        if let Some(column) = self
+            .column_view
+            .columns()
+            .item(1)
+            .and_downcast::<gtk::ColumnViewColumn>()
+        {
+            column.set_visible(visible);
+        }
+    }
+
+    /// Zoom level of the current view, 0..=MAX_ZOOM.
+    pub fn zoom(&self) -> u8 {
+        match self.mode.get() {
+            ViewMode::List => self.list_zoom.get(),
+            ViewMode::Grid => self.grid_zoom.get(),
+        }
+    }
+
+    /// Sets the current view's zoom level. Returns the level now in use.
+    pub fn set_zoom(&self, level: u8) -> u8 {
+        let level = level.min(MAX_ZOOM);
+        match self.mode.get() {
+            ViewMode::List => {
+                self.list_zoom.set(level);
+                self.apply_list_font();
+            }
+            ViewMode::Grid => self.grid_zoom.set(level),
+        }
+        let items: Vec<gtk::ListItem> = self
+            .name_cells
+            .borrow()
+            .iter()
+            .filter_map(|(widget, item)| {
+                size_cell(widget, &self.list_zoom, &self.grid_zoom);
+                item.upgrade()
+            })
+            .collect();
+        // Redraw: thumbnails appear or change size class.
+        for item in items {
+            if let Some(info) = file_info(&item) {
+                self.hub.announce(&info);
+            }
+        }
+        level
+    }
+
+    /// The list's text grows with its zoom level (CSS class per level; the
+    /// style sheet is loaded the first time it is needed).
+    fn apply_list_font(&self) {
+        let level = usize::from(self.list_zoom.get());
+        // Size and Modified columns widen with the text.
+        let columns = self.column_view.columns();
+        for (i, base) in [(2u32, 90.0f32), (3, 120.0)] {
+            if let Some(column) = columns.item(i).and_downcast::<gtk::ColumnViewColumn>() {
+                column.set_fixed_width((base * LIST_FONT[level]).round() as i32);
+            }
+        }
+        for i in 1..LIST_FONT.len() {
+            self.column_view.remove_css_class(&format!("zyft-zoom-{i}"));
+        }
+        if level > 0 {
+            ensure_zoom_css();
+            self.column_view
+                .add_css_class(&format!("zyft-zoom-{level}"));
+        }
+    }
+
+    pub fn set_model(&self, model: &impl IsA<gtk::SelectionModel>) {
+        let model = model.clone().upcast::<gtk::SelectionModel>();
+        match self.mode.get() {
+            ViewMode::List => self.column_view.set_model(Some(&model)),
+            ViewMode::Grid => self.grid_view.set_model(Some(&model)),
+        }
+        self.selection.replace(Some(model));
+    }
+
+    /// Call when a new folder starts loading.
+    pub fn begin_load(&self) {
+        self.user_moved.set(false);
+        self.list_scroll.vadjustment().set_value(0.0);
+        self.grid_scroll.vadjustment().set_value(0.0);
+    }
+
+    /// Redraws the visible row (all columns) showing `info`, after its
+    /// attributes were updated in place.
+    pub fn refresh_row(&self, info: &gio::FileInfo) {
+        self.hub.announce(info);
+    }
+
+    /// If the list is sorted by a column other than Name (whose order an
+    /// in-place size or date change can break), re-sorts it.
+    pub fn resort_if_needed(&self) {
+        let Some(sorter) = self
+            .column_view
+            .sorter()
+            .and_downcast::<gtk::ColumnViewSorter>()
+        else {
+            return;
+        };
+        if let Some(column) = sorter.primary_sort_column() {
+            if column.title().as_deref() != Some("Name") {
+                if let Some(column_sorter) = column.sorter() {
+                    column_sorter.changed(gtk::SorterChange::Different);
+                }
+            }
+        }
+    }
+
+    /// Position of the row that has keyboard focus, if `focus` (the
+    /// window's focus widget) is a row or cell of this list bound to an
+    /// item. `None` also when the focused row is a leftover whose item was
+    /// removed: GTK keeps focus on it, but Enter and arrows do nothing.
+    pub fn cursor_position(&self, focus: Option<gtk::Widget>) -> Option<u32> {
+        self.position_for_widget(&focus?)
+    }
+
+    /// Position of the row containing `widget` (any widget inside a row,
+    /// e.g. from `pick`, or the row itself), if it is bound to an item.
+    pub fn position_for_widget(&self, widget: &gtk::Widget) -> Option<u32> {
+        if !widget.is_ancestor(&self.widget) {
+            return None;
+        }
+        let cells = self.name_cells.borrow();
+        let lookup = |w: &gtk::Widget| cells.get(w).and_then(|weak| weak.upgrade());
+        // Walk up from the widget; at each level also look one and two
+        // levels down (row -> cell -> our Name cell child).
+        let mut level = Some(widget.clone());
+        while let Some(w) = level {
+            if w == *self.widget.upcast_ref::<gtk::Widget>() {
+                break;
+            }
+            let mut candidates = vec![w.clone()];
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                candidates.push(c.clone());
+                if let Some(grandchild) = c.first_child() {
+                    candidates.push(grandchild);
+                }
+                child = c.next_sibling();
+            }
+            if let Some(item) = candidates.iter().find_map(lookup) {
+                item.item()?;
+                let pos = item.position();
+                return (pos != gtk::INVALID_LIST_POSITION).then_some(pos);
+            }
+            level = w.parent();
+        }
+        None
+    }
+
+    /// Bounds of the visible row (list) or cell (grid) at `pos`, relative
+    /// to `widget`.
+    pub fn row_bounds(&self, pos: u32) -> Option<gtk::graphene::Rect> {
+        let cells = self.name_cells.borrow();
+        let cell = cells.iter().find_map(|(widget, weak)| {
+            let item = weak.upgrade()?;
+            (item.item().is_some() && item.position() == pos).then(|| widget.clone())
+        })?;
+        let b = cell.compute_bounds(&self.widget)?;
+        if self.mode.get() == ViewMode::Grid {
+            return Some(b);
+        }
+        // The row is the cell's grandparent or higher; use the cell's
+        // height and the view's full width.
+        Some(gtk::graphene::Rect::new(
+            0.0,
+            b.y(),
+            self.widget.width() as f32,
+            b.height(),
+        ))
+    }
+
+    /// Shared flag: true once the user scrolled or used the keyboard in the
+    /// list since the current folder started loading.
+    pub fn user_moved_flag(&self) -> Rc<Cell<bool>> {
+        self.user_moved.clone()
+    }
+}
+
+fn size_text(info: &gio::FileInfo) -> String {
+    if model::is_dir(info) {
+        String::new()
+    } else {
+        glib::format_size(u64::try_from(info.size()).unwrap_or(0)).to_string()
+    }
+}
+
+fn file_info(item: &gtk::ListItem) -> Option<gio::FileInfo> {
+    item.item().and_downcast::<gio::FileInfo>()
+}
+
+/// Lets rows redraw when their item's attributes change in place.
+/// `FileInfo` has no change signal, so each row widget subscribes to this
+/// hub at setup and redraws if the announced item is the one it shows.
+#[derive(Clone)]
+struct RowRefreshHub {
+    signal: gio::SimpleAction,
+    changed: Rc<RefCell<Option<gio::FileInfo>>>,
+}
+
+impl RowRefreshHub {
+    fn new() -> Self {
+        Self {
+            signal: gio::SimpleAction::new("row-refresh", None),
+            changed: Rc::default(),
+        }
+    }
+
+    fn announce(&self, info: &gio::FileInfo) {
+        self.changed.replace(Some(info.clone()));
+        self.signal.activate(None);
+        self.changed.replace(None);
+    }
+}
+
+/// A factory whose rows are drawn by `bind` on bind and again whenever the
+/// hub announces a change to the bound item.
+fn live_factory(
+    hub: &RowRefreshHub,
+    setup: impl Fn(&gtk::ListItem) + 'static,
+    bind: impl Fn(&gtk::ListItem, &gio::FileInfo) + 'static,
+) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    let bind = Rc::new(bind);
+    let handlers: Rc<RefCell<HashMap<gtk::ListItem, glib::SignalHandlerId>>> = Rc::default();
+
+    {
+        let hub = hub.clone();
+        let bind = bind.clone();
+        let handlers = handlers.clone();
+        factory.connect_setup(move |_, obj| {
+            let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            setup(item);
+            let weak_item = item.downgrade();
+            let changed = hub.changed.clone();
+            let bind = bind.clone();
+            let id = hub.signal.connect_activate(move |_, _| {
+                let Some(item) = weak_item.upgrade() else {
+                    return;
+                };
+                let Some(info) = file_info(&item) else {
+                    return;
+                };
+                if changed.borrow().as_ref() == Some(&info) {
+                    bind(&item, &info);
+                }
+            });
+            handlers.borrow_mut().insert(item.clone(), id);
+        });
+    }
+
+    factory.connect_bind(move |_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let Some(info) = file_info(item) {
+            bind(item, &info);
+        }
+    });
+
+    let hub = hub.clone();
+    factory.connect_teardown(move |_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let Some(id) = handlers.borrow_mut().remove(item) {
+            hub.signal.disconnect(id);
+        }
+    });
+    factory
+}
+
+fn name_factory(
+    hub: &RowRefreshHub,
+    cells: &NameCells,
+    zoom: &Rc<Cell<u8>>,
+    thumbs: &Rc<Thumbs>,
+    drag: &DragFiles,
+) -> gtk::SignalListItemFactory {
+    let register = cells.clone();
+    let drag = drag.clone();
+    let (bind_zoom, thumbs) = (zoom.clone(), thumbs.clone());
+    let zoom = zoom.clone();
+    let factory = live_factory(
+        hub,
+        move |item| {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let icon = gtk::Image::new();
+            icon.set_pixel_size(LIST_ICON[usize::from(zoom.get())]);
+            let label = gtk::Label::builder()
+                .xalign(0.0)
+                .ellipsize(pango::EllipsizeMode::Middle)
+                .width_chars(12)
+                .build();
+            row.append(&icon);
+            row.append(&label);
+            let star = gtk::Image::from_icon_name("starred-symbolic");
+            star.add_css_class("dim-label");
+            star.set_visible(false);
+            row.append(&star);
+            item.set_child(Some(&row));
+            add_drag_source(row.upcast_ref(), item.downgrade(), &drag);
+            register.borrow_mut().insert(row.upcast(), item.downgrade());
+        },
+        move |item, info| {
+            let Some(row) = item.child() else { return };
+            if let Some(icon) = row.first_child().and_downcast::<gtk::Image>() {
+                let px = LIST_ICON[usize::from(bind_zoom.get())];
+                let thumb = (px >= LIST_THUMB_MIN)
+                    .then(|| thumbs.get(info, px))
+                    .flatten();
+                set_icon(&icon, info, thumb);
+            }
+            let label = row.first_child().and_then(|i| i.next_sibling());
+            if let Some(label) = label.and_downcast::<gtk::Label>() {
+                label.set_text(&info.display_name());
+            }
+            if let Some(star) = row.last_child().and_downcast::<gtk::Image>() {
+                let starred = model::item_file(info)
+                    .is_some_and(|f| crate::places::is_starred(&f.uri()));
+                star.set_visible(starred);
+            }
+        },
+    );
+    let cells = cells.clone();
+    factory.connect_teardown(move |_, obj| {
+        if let Some(child) = obj.downcast_ref::<gtk::ListItem>().and_then(|i| i.child()) {
+            cells.borrow_mut().remove(&child);
+        }
+    });
+    factory
+}
+
+/// Grid cell: a big icon above the name (up to two lines).
+fn grid_factory(
+    hub: &RowRefreshHub,
+    cells: &NameCells,
+    zoom: &Rc<Cell<u8>>,
+    thumbs: &Rc<Thumbs>,
+    drag: &DragFiles,
+) -> gtk::SignalListItemFactory {
+    let register = cells.clone();
+    let drag = drag.clone();
+    let (bind_zoom, thumbs) = (zoom.clone(), thumbs.clone());
+    let zoom = zoom.clone();
+    let factory = live_factory(
+        hub,
+        move |item| {
+            let cell = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            cell.add_css_class(GRID_CELL);
+            cell.set_margin_top(6);
+            cell.set_margin_bottom(6);
+            let icon = gtk::Image::new();
+            let label = gtk::Label::builder()
+                .justify(gtk::Justification::Center)
+                .wrap(true)
+                .wrap_mode(pango::WrapMode::WordChar)
+                .lines(2)
+                .ellipsize(pango::EllipsizeMode::End)
+                .width_chars(1)
+                .max_width_chars(1)
+                .build();
+            cell.append(&icon);
+            cell.append(&label);
+            let level = usize::from(zoom.get());
+            icon.set_pixel_size(GRID_ICON[level]);
+            cell.set_width_request(GRID_WIDTH[level]);
+            item.set_child(Some(&cell));
+            add_drag_source(cell.upcast_ref(), item.downgrade(), &drag);
+            register
+                .borrow_mut()
+                .insert(cell.upcast(), item.downgrade());
+        },
+        move |item, info| {
+            let Some(cell) = item.child() else { return };
+            if let Some(icon) = cell.first_child().and_downcast::<gtk::Image>() {
+                let px = GRID_ICON[usize::from(bind_zoom.get())];
+                set_icon(&icon, info, thumbs.get(info, px));
+            }
+            if let Some(label) = cell.last_child().and_downcast::<gtk::Label>() {
+                let name = info.display_name();
+                label.set_text(&name);
+                label.set_tooltip_text(Some(&name));
+            }
+        },
+    );
+    let cells = cells.clone();
+    factory.connect_teardown(move |_, obj| {
+        if let Some(child) = obj.downcast_ref::<gtk::ListItem>().and_then(|i| i.child()) {
+            cells.borrow_mut().remove(&child);
+        }
+    });
+    factory
+}
+
+/// Dragging an item drags the selected files (to folders, the sidebar,
+/// other tabs, windows and apps).
+fn add_drag_source(widget: &gtk::Widget, item: glib::WeakRef<gtk::ListItem>, drag: &DragFiles) {
+    let source = gtk::DragSource::new();
+    source.set_actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE);
+    let drag = drag.clone();
+    source.connect_prepare(move |_, _, _| {
+        let item = item.upgrade()?;
+        item.item()?;
+        let files = drag.borrow().as_ref().map(|f| f(item.position()))?;
+        if files.is_empty() {
+            return None;
+        }
+        Some(gtk::gdk::ContentProvider::for_value(
+            &gtk::gdk::FileList::from_array(&files).to_value(),
+        ))
+    });
+    source.connect_drag_begin(|source, _| {
+        if let Some(widget) = source.widget() {
+            let icon = gtk::WidgetPaintable::new(Some(&widget));
+            source.set_icon(Some(&icon), 0, 0);
+        }
+    });
+    widget.add_controller(source);
+}
+
+/// Shows the thumbnail if there is one, else the file type icon.
+fn set_icon(icon: &gtk::Image, info: &gio::FileInfo, thumb: Option<gtk::gdk::Texture>) {
+    match thumb {
+        Some(texture) => icon.set_paintable(Some(&texture)),
+        None => icon.set_from_gicon(
+            &info
+                .icon()
+                .unwrap_or_else(|| gio::ThemedIcon::new("text-x-generic").upcast()),
+        ),
+    }
+}
+
+/// Resizes an existing name cell (list) or icon cell (grid) to the zoom level.
+fn size_cell(widget: &gtk::Widget, list_zoom: &Cell<u8>, grid_zoom: &Cell<u8>) {
+    let Some(icon) = widget.first_child().and_downcast::<gtk::Image>() else {
+        return;
+    };
+    if widget.has_css_class(GRID_CELL) {
+        let level = usize::from(grid_zoom.get());
+        icon.set_pixel_size(GRID_ICON[level]);
+        widget.set_width_request(GRID_WIDTH[level]);
+    } else {
+        icon.set_pixel_size(LIST_ICON[usize::from(list_zoom.get())]);
+    }
+}
+
+/// Loads the list's zoom font sizes once, on first use.
+/// True if (x, y) in `stack` is in a view but not on an item, header or
+/// scrollbar.
+fn on_empty_space(stack: &gtk::Stack, x: f64, y: f64) -> bool {
+    let Some(mut w) = stack.pick(x, y, gtk::PickFlags::DEFAULT) else {
+        return false;
+    };
+    loop {
+        if w == *stack.upcast_ref::<gtk::Widget>() {
+            return true;
+        }
+        let name = w.css_name();
+        if matches!(name.as_str(), "header" | "scrollbar") {
+            return false;
+        }
+        let Some(parent) = w.parent() else {
+            return false;
+        };
+        let item = (name == "row" && parent.css_name() == "listview")
+            || (name == "child" && parent.css_name() == "gridview");
+        if item {
+            return false;
+        }
+        w = parent;
+    }
+}
+
+/// Items inside the selection box look selected while dragging.
+fn ensure_rubberband_css() {
+    thread_local! {
+        static LOADED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LOADED.with(|l| l.replace(true)) {
+        return;
+    }
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(
+        "columnview > listview > row:active:not(:selected), \
+         gridview > child:active:not(:selected) { \
+           background-color: alpha(@theme_selected_bg_color, 0.75); \
+           color: @theme_selected_fg_color; }",
+    );
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+fn ensure_zoom_css() {
+    thread_local! {
+        static LOADED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LOADED.with(|l| l.replace(true)) {
+        return;
+    }
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let css: String = LIST_FONT
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, scale)| {
+            format!("columnview.zyft-zoom-{i} > listview {{ font-size: {scale}em; }}\n")
+        })
+        .collect();
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&css);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+/// A one-label column. `text` gets the item and the current local time.
+fn label_factory(
+    hub: &RowRefreshHub,
+    xalign: f32,
+    text: impl Fn(&gio::FileInfo, Option<&glib::DateTime>) -> String + 'static,
+) -> gtk::SignalListItemFactory {
+    live_factory(
+        hub,
+        move |item| {
+            let label = gtk::Label::builder().xalign(xalign).build();
+            label.add_css_class("dim-label");
+            label.add_css_class("numeric");
+            item.set_child(Some(&label));
+        },
+        move |item, info| {
+            if let Some(label) = item.child().and_downcast::<gtk::Label>() {
+                let now = glib::DateTime::now_local().ok();
+                label.set_text(&text(info, now.as_ref()));
+            }
+        },
+    )
+}

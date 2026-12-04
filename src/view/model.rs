@@ -1,0 +1,588 @@
+//! File list model: `ListStore` (filled by a `DirectoryList`) → hidden
+//! filter → sort → selection.
+//!
+//! Items are the `gio::FileInfo` objects produced by `gtk::DirectoryList`
+//! (each one carries its `gio::File` in the `standard::file` attribute).
+//! Listing, filtering and sorting are all incremental, so a folder with
+//! 50,000 entries never blocks the main loop.
+
+use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gtk::prelude::*;
+use gtk::{gio, glib};
+
+/// Only what the view needs. No `standard::content-type`, which can sniff
+/// file contents; `standard::icon` and `standard::fast-content-type` use the
+/// fast, name-based guess.
+pub const LIST_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
+standard::icon,standard::fast-content-type,standard::size,standard::is-hidden,\
+standard::is-backup,standard::target-uri,time::modified";
+
+pub struct FileModel {
+    /// Lists the folder (async, in batches). Its items are copied into
+    /// `store`; it is not monitored, live changes are applied to `store`.
+    pub loader: gtk::DirectoryList,
+    store: gio::ListStore,
+    /// Search results, shown instead of `store` while searching.
+    results: gio::ListStore,
+    searching: Rc<Cell<bool>>,
+    pub filtered: gtk::FilterListModel,
+    filter: gtk::CustomFilter,
+    show_hidden: Rc<Cell<bool>>,
+    pub sorted: gtk::SortListModel,
+    pub selection: gtk::MultiSelection,
+    /// Name -> item in `store`, so a change finds its item in O(1).
+    index: Rc<RefCell<HashMap<PathBuf, gio::FileInfo>>>,
+    /// While true, `loader` changes are mirrored into `store`.
+    mirroring: Rc<Cell<bool>>,
+}
+
+impl FileModel {
+    /// `column_sorter` is the `ColumnView`'s sorter (header clicks). Folders
+    /// always come first, whatever the column and direction.
+    pub fn new(column_sorter: Option<gtk::Sorter>, show_hidden: bool) -> Self {
+        let show_hidden = Rc::new(Cell::new(show_hidden));
+        let loader = gtk::DirectoryList::new(Some(LIST_ATTRIBUTES), None::<&gio::File>);
+        // GTK's own monitoring applies every event as a separate model update,
+        // which froze the UI for seconds on a 50,000 file burst. The window
+        // batches monitor events instead (see `view::changes`).
+        loader.set_monitored(false);
+        let store = gio::ListStore::new::<gio::FileInfo>();
+
+        let show = show_hidden.clone();
+        let filter = gtk::CustomFilter::new(move |obj| {
+            show.get()
+                || obj
+                    .downcast_ref::<gio::FileInfo>()
+                    .is_some_and(|i| !is_hidden(i))
+        });
+        let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
+        filtered.set_incremental(true);
+
+        let sorter = gtk::MultiSorter::new();
+        sorter.append(folders_first_sorter());
+        if let Some(column_sorter) = column_sorter {
+            sorter.append(column_sorter);
+        }
+        let sorted = gtk::SortListModel::new(Some(filtered.clone()), Some(sorter));
+        sorted.set_incremental(true);
+
+        let selection = gtk::MultiSelection::new(Some(sorted.clone()));
+
+        let index: Rc<RefCell<HashMap<PathBuf, gio::FileInfo>>> = Rc::default();
+        let mirroring = Rc::new(Cell::new(false));
+        {
+            let (store, index, mirroring) = (store.clone(), index.clone(), mirroring.clone());
+            loader.connect_items_changed(move |loader, pos, removed, added| {
+                if !mirroring.get() {
+                    return;
+                }
+                let mut index = index.borrow_mut();
+                for i in pos..pos + removed {
+                    if let Some(old) = store.item(i).and_downcast::<gio::FileInfo>() {
+                        index.remove(&old.name());
+                    }
+                }
+                let new: Vec<gio::FileInfo> = (pos..pos + added)
+                    .filter_map(|i| loader.item(i).and_downcast::<gio::FileInfo>())
+                    .collect();
+                store.splice(pos, removed.min(store.n_items().saturating_sub(pos)), &new);
+                for info in new {
+                    index.insert(info.name(), info);
+                }
+            });
+        }
+
+        Self {
+            loader,
+            store,
+            results: gio::ListStore::new::<gio::FileInfo>(),
+            searching: Rc::new(Cell::new(false)),
+            filtered,
+            filter,
+            show_hidden,
+            sorted,
+            selection,
+            index,
+            mirroring,
+        }
+    }
+
+    /// Starts listing `dir` from scratch (also when it is the same folder).
+    pub fn load(&self, dir: &gio::File) {
+        self.mirroring.set(false);
+        self.loader.set_file(None::<&gio::File>);
+        self.store.remove_all();
+        self.index.borrow_mut().clear();
+        self.mirroring.set(true);
+        self.loader.set_file(Some(dir));
+    }
+
+    /// Shows an empty result list instead of the folder (the folder keeps
+    /// loading and updating underneath).
+    pub fn begin_search(&self) {
+        self.results.remove_all();
+        if !self.searching.replace(true) {
+            self.filtered.set_model(Some(&self.results));
+        }
+    }
+
+    /// Back to the folder's items.
+    pub fn end_search(&self) {
+        if self.searching.replace(false) {
+            self.filtered.set_model(Some(&self.store));
+        }
+        self.results.remove_all();
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.searching.get()
+    }
+
+    pub fn add_results(&self, infos: &[gio::FileInfo]) {
+        self.results.splice(self.results.n_items(), 0, infos);
+    }
+
+    /// Drops results for files that were moved away (e.g. to the trash).
+    pub fn remove_results(&self, uris: &HashSet<String>) {
+        let mut i = self.results.n_items();
+        while i > 0 {
+            i -= 1;
+            let gone = self
+                .results
+                .item(i)
+                .and_downcast::<gio::FileInfo>()
+                .and_then(|info| info.attribute_object("standard::file"))
+                .and_downcast::<gio::File>()
+                .is_some_and(|f| uris.contains(f.uri().as_str()));
+            if gone {
+                self.results.remove(i);
+            }
+        }
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden.get()
+    }
+
+    /// Shows or hides hidden and backup files (re-filters incrementally).
+    pub fn set_show_hidden(&self, show: bool) {
+        if self.show_hidden.replace(show) == show {
+            return;
+        }
+        self.filter.changed(if show {
+            gtk::FilterChange::LessStrict
+        } else {
+            gtk::FilterChange::MoreStrict
+        });
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loader.is_loading()
+    }
+
+    /// Applies fresh attributes for a file that changed on disk to its
+    /// existing item (same object, so selection and position are kept).
+    /// Returns the updated item, or `None` if the file is not listed.
+    pub fn update_info(&self, fresh: &gio::FileInfo, file: &gio::File) -> Option<gio::FileInfo> {
+        let existing = self.index.borrow().get(&fresh.name()).cloned()?;
+        fresh.copy_into(&existing);
+        // `copy_into` clears the destination first, including the file object.
+        existing.set_attribute_object("standard::file", file);
+        Some(existing)
+    }
+
+    /// True if an item with this name is listed (hidden ones included).
+    pub fn contains(&self, name: &std::ffi::OsStr) -> bool {
+        self.index.borrow().contains_key(Path::new(name))
+    }
+
+    /// Names of all listed items, hidden ones included.
+    pub fn names(&self) -> HashSet<OsString> {
+        self.index
+            .borrow()
+            .keys()
+            .map(|p| p.clone().into_os_string())
+            .collect()
+    }
+
+    /// Adds new items in one model update. Callers update existing names
+    /// with `update_info` first; duplicates here are skipped.
+    pub fn append(&self, infos: Vec<gio::FileInfo>) {
+        let mut index = self.index.borrow_mut();
+        let new: Vec<gio::FileInfo> = infos
+            .into_iter()
+            .filter(|info| !index.contains_key(&info.name()))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        for info in &new {
+            index.insert(info.name(), info.clone());
+        }
+        drop(index);
+        self.store.splice(self.store.n_items(), 0, &new);
+    }
+
+    /// Removes the items with these names, in one pass over the store.
+    pub fn remove_names(&self, names: &HashSet<OsString>) {
+        {
+            let index = self.index.borrow();
+            if !names.iter().any(|n| index.contains_key(Path::new(n))) {
+                return;
+            }
+        }
+        let mut positions = Vec::new();
+        for i in 0..self.store.n_items() {
+            if let Some(info) = self.store.item(i).and_downcast::<gio::FileInfo>() {
+                if names.contains(info.name().as_os_str()) {
+                    positions.push(i);
+                }
+            }
+        }
+        let mut index = self.index.borrow_mut();
+        // Back to front so earlier positions stay valid; adjacent positions
+        // are removed as one range.
+        let mut i = positions.len();
+        while i > 0 {
+            let end = positions[i - 1];
+            let mut start = end;
+            i -= 1;
+            while i > 0 && positions[i - 1] + 1 == start {
+                start -= 1;
+                i -= 1;
+            }
+            for p in start..=end {
+                if let Some(info) = self.store.item(p).and_downcast::<gio::FileInfo>() {
+                    index.remove(&info.name());
+                }
+            }
+            self.store
+                .splice(start, end - start + 1, &[] as &[gio::FileInfo]);
+        }
+    }
+}
+
+pub fn is_dir(info: &gio::FileInfo) -> bool {
+    info.file_type() == gio::FileType::Directory
+}
+
+/// Network shares, servers and drives shown in network:/// and similar:
+/// opening one goes to its target (mounting it first if needed).
+pub fn is_place(info: &gio::FileInfo) -> bool {
+    matches!(
+        info.file_type(),
+        gio::FileType::Shortcut | gio::FileType::Mountable
+    ) && info.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI)
+}
+
+/// The `gio::File` for a listed item. `DirectoryList` stores it in the
+/// `standard::file` attribute; fall back to `dir/name`.
+pub fn file_of(info: &gio::FileInfo, dir: &gio::File) -> gio::File {
+    let file = info
+        .attribute_object("standard::file")
+        .and_downcast::<gio::File>()
+        .unwrap_or_else(|| dir.child(info.name()));
+    // Recent items and network places stand for their target.
+    if file.has_uri_scheme("recent") || is_place(info) {
+        if let Some(target) = info.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI) {
+            return gio::File::for_uri(&target);
+        }
+    }
+    file
+}
+
+/// The file an item stands for, if the item carries it (listings and
+/// search results do): for Recent items, the real file.
+pub fn item_file(info: &gio::FileInfo) -> Option<gio::File> {
+    let file = info
+        .attribute_object("standard::file")
+        .and_downcast::<gio::File>()?;
+    if file.has_uri_scheme("recent") {
+        let target = info.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI)?;
+        return Some(gio::File::for_uri(&target));
+    }
+    Some(file)
+}
+
+/// Stops listing and shows nothing (for views that are not folders).
+impl FileModel {
+    pub fn clear(&self) {
+        self.mirroring.set(false);
+        self.loader.set_file(None::<&gio::File>);
+        self.store.remove_all();
+        self.index.borrow_mut().clear();
+    }
+}
+
+pub fn is_hidden(info: &gio::FileInfo) -> bool {
+    info.is_hidden() || info.is_backup()
+}
+
+fn info(obj: &glib::Object) -> Option<&gio::FileInfo> {
+    obj.downcast_ref::<gio::FileInfo>()
+}
+
+fn folders_first_sorter() -> gtk::CustomSorter {
+    gtk::CustomSorter::new(|a, b| match (info(a), info(b)) {
+        (Some(a), Some(b)) => is_dir(b).cmp(&is_dir(a)).into(),
+        _ => gtk::Ordering::Equal,
+    })
+}
+
+fn by_name(a: &gio::FileInfo, b: &gio::FileInfo) -> Ordering {
+    natural_cmp(&a.display_name(), &b.display_name())
+}
+
+pub fn name_sorter() -> gtk::CustomSorter {
+    gtk::CustomSorter::new(|a, b| match (info(a), info(b)) {
+        (Some(a), Some(b)) => by_name(a, b).into(),
+        _ => gtk::Ordering::Equal,
+    })
+}
+
+/// Files by size; folders have no meaningful size, so they sort by name.
+pub fn size_sorter() -> gtk::CustomSorter {
+    gtk::CustomSorter::new(|a, b| match (info(a), info(b)) {
+        (Some(a), Some(b)) => {
+            let size = |i: &gio::FileInfo| if is_dir(i) { 0 } else { i.size() };
+            size(a).cmp(&size(b)).then_with(|| by_name(a, b)).into()
+        }
+        _ => gtk::Ordering::Equal,
+    })
+}
+
+pub fn modified_sorter() -> gtk::CustomSorter {
+    gtk::CustomSorter::new(|a, b| match (info(a), info(b)) {
+        (Some(a), Some(b)) => {
+            let mtime = |i: &gio::FileInfo| i.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED);
+            mtime(a).cmp(&mtime(b)).then_with(|| by_name(a, b)).into()
+        }
+        _ => gtk::Ordering::Equal,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers.
+
+/// Case-insensitive natural order: "file2" < "File10". Digit runs compare by
+/// value. Names equal under these rules fall back to a plain byte compare so
+/// the order is total and stable.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    natural_cmp_ci(a, b).then_with(|| a.cmp(b))
+}
+
+fn natural_cmp_ci(mut a: &str, mut b: &str) -> Ordering {
+    loop {
+        let (ca, cb) = match (a.chars().next(), b.chars().next()) {
+            (Some(ca), Some(cb)) => (ca, cb),
+            // Shorter name (a prefix of the other) first.
+            _ => return b.is_empty().cmp(&a.is_empty()),
+        };
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let la = a.bytes().take_while(u8::is_ascii_digit).count();
+            let lb = b.bytes().take_while(u8::is_ascii_digit).count();
+            let (da, ra) = a.split_at(la);
+            let (db, rb) = b.split_at(lb);
+            let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
+            // Longer number (without leading zeros) is bigger; same length
+            // compares digit by digit. No overflow for huge numbers.
+            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            a = ra;
+            b = rb;
+        } else {
+            let ord = ca
+                .to_lowercase()
+                .map(fold_accent)
+                .cmp(cb.to_lowercase().map(fold_accent));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            a = &a[ca.len_utf8()..];
+            b = &b[cb.len_utf8()..];
+        }
+    }
+}
+
+/// Search words: lowercase, accents folded, split on whitespace.
+pub fn search_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(fold).collect()
+}
+
+/// True if every search word appears in `name` (case and accents ignored).
+pub fn matches_terms(name: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let name = fold(name);
+    terms.iter().all(|t| name.contains(t.as_str()))
+}
+
+fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(fold_accent)
+        .collect()
+}
+
+/// Folds common Latin accents to the base letter so "émile" sorts with "e".
+/// Input is already lowercase. Not full Unicode collation, but no locale
+/// lookups or allocations in the comparator.
+fn fold_accent(c: char) -> char {
+    match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => 'e',
+        'ì'..='ï' | 'ī' | 'į' | 'ı' => 'i',
+        'ł' | 'ľ' => 'l',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ő' => 'o',
+        'ř' => 'r',
+        'ś' | 'š' | 'ş' => 's',
+        'ť' | 'ţ' => 't',
+        'ù'..='ü' | 'ū' | 'ů' | 'ű' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    }
+}
+
+pub fn item_count_text(n: u32) -> String {
+    if n == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{n} items")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DateStyle {
+    /// "14:32"
+    Today,
+    /// "3 Dec"
+    ThisYear,
+    /// "3 Dec 2024"
+    Older,
+}
+
+/// Picks a date format from (year, day-of-year) of the file and of now.
+pub fn date_style(file: (i32, i32), now: (i32, i32)) -> DateStyle {
+    if file == now {
+        DateStyle::Today
+    } else if file.0 == now.0 {
+        DateStyle::ThisYear
+    } else {
+        DateStyle::Older
+    }
+}
+
+pub fn format_modified(modified: &glib::DateTime, now: &glib::DateTime) -> String {
+    let style = date_style(
+        (modified.year(), modified.day_of_year()),
+        (now.year(), now.day_of_year()),
+    );
+    let fmt = match style {
+        DateStyle::Today => "%H:%M",
+        DateStyle::ThisYear => "%-d %b",
+        DateStyle::Older => "%-d %b %Y",
+    };
+    modified
+        .format(fmt)
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sorted(mut names: Vec<&str>) -> Vec<&str> {
+        names.sort_by(|a, b| natural_cmp(a, b));
+        names
+    }
+
+    #[test]
+    fn natural_numbers() {
+        assert_eq!(
+            sorted(vec!["file10", "file2", "file1", "file20"]),
+            ["file1", "file2", "file10", "file20"]
+        );
+    }
+
+    #[test]
+    fn natural_case_insensitive() {
+        assert_eq!(sorted(vec!["b", "A", "a", "B"]), ["A", "a", "B", "b"]);
+        assert_eq!(natural_cmp("File2", "file10"), Ordering::Less);
+        assert_eq!(
+            sorted(vec!["Élan", "zebra", "émile"]),
+            ["Élan", "émile", "zebra"]
+        );
+    }
+
+    #[test]
+    fn natural_leading_zeros_and_huge_numbers() {
+        assert_eq!(natural_cmp("a007", "a7"), Ordering::Less); // tie-break only
+        assert_eq!(natural_cmp("a007", "a8"), Ordering::Less);
+        assert_eq!(
+            natural_cmp("x99999999999999999999999", "x100000000000000000000000"),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn natural_prefixes_and_mixed() {
+        assert_eq!(natural_cmp("abc", "abcd"), Ordering::Less);
+        assert_eq!(natural_cmp("", "a"), Ordering::Less);
+        assert_eq!(natural_cmp("a", "a"), Ordering::Equal);
+        assert_eq!(natural_cmp("1abc", "abc"), Ordering::Less); // '1' < 'a'
+        assert_eq!(
+            sorted(vec!["v1.10", "v1.9", "v1.2"]),
+            ["v1.2", "v1.9", "v1.10"]
+        );
+    }
+
+    #[test]
+    fn item_counts() {
+        assert_eq!(item_count_text(0), "0 items");
+        assert_eq!(item_count_text(1), "1 item");
+        assert_eq!(item_count_text(50000), "50000 items");
+    }
+
+    #[test]
+    fn date_styles() {
+        assert_eq!(date_style((2026, 338), (2026, 338)), DateStyle::Today);
+        assert_eq!(date_style((2026, 10), (2026, 338)), DateStyle::ThisYear);
+        assert_eq!(date_style((2025, 338), (2026, 338)), DateStyle::Older);
+    }
+
+    #[test]
+    fn modified_formats() {
+        let tz = glib::TimeZone::utc();
+        let now = glib::DateTime::new(&tz, 2026, 12, 4, 15, 0, 0.0).unwrap();
+        let today = glib::DateTime::new(&tz, 2026, 12, 4, 9, 5, 0.0).unwrap();
+        let earlier = glib::DateTime::new(&tz, 2026, 3, 7, 9, 5, 0.0).unwrap();
+        let old = glib::DateTime::new(&tz, 2024, 3, 7, 9, 5, 0.0).unwrap();
+        assert_eq!(format_modified(&today, &now), "09:05");
+        assert_eq!(format_modified(&earlier, &now), "7 Mar");
+        assert_eq!(format_modified(&old, &now), "7 Mar 2024");
+    }
+
+    #[test]
+    fn search_matching() {
+        let t = search_terms("  Rapport  ÉTÉ ");
+        assert_eq!(t, ["rapport", "ete"]);
+        assert!(matches_terms("Rapport d'été 2024.pdf", &t));
+        assert!(matches_terms("ete-RAPPORT.txt", &t));
+        assert!(!matches_terms("rapport.pdf", &t));
+        assert!(!matches_terms("anything", &search_terms("   ")));
+    }
+}

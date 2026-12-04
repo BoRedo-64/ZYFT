@@ -1,0 +1,279 @@
+# ZYFT
+
+A fast, lightweight GTK4 file manager for Omarchy (Arch Linux + Hyprland).
+
+v1 features: breadcrumb path bar, places sidebar, sortable list (folders
+first, natural sort), history navigation, live updates, open / open with,
+hidden files, multi-select, rename, new folder, copy / cut / paste with
+conflict handling and progress, trash with undo, type to find, context menu,
+and a resident daemon for instant windows.
+
+## Build
+
+```sh
+sudo pacman -S --needed rust gtk4 base-devel pkgconf
+make build      # release build
+make run        # debug run (ARGS="/some/path")
+make test
+make lint
+make install    # ~/.local/bin/zyft and ~/.local/share/applications/zyft.desktop
+```
+
+Set as the default folder handler:
+
+```sh
+xdg-mime default zyft.desktop inode/directory
+```
+
+## Hyprland
+
+```
+exec-once = zyft --daemon
+bind = SUPER SHIFT, F, exec, zyft
+```
+
+With the daemon running, `zyft [PATH]` only sends a D-Bus message and the
+resident process opens the window. Closing the last window keeps the daemon.
+
+## Usage
+
+```
+zyft [--daemon] [PATH]
+```
+
+`PATH` defaults to `start_dir` from the config, else `$HOME`. Relative
+paths are resolved against the calling shell's folder, also when the daemon
+opens the window.
+
+| Key                             | Action                                    |
+|---------------------------------|-------------------------------------------|
+| Enter / double click            | Open folder, or file(s) in default app    |
+| Backspace / Alt+Up              | Parent folder (Backspace: in the list)    |
+| Alt+Left / mouse back           | Back                                      |
+| Alt+Right / mouse forward       | Forward                                   |
+| F5 / Ctrl+R                     | Reload the folder                         |
+| Ctrl+L                          | Edit the location as text                 |
+| Ctrl+H                          | Show / hide hidden files                  |
+| Ctrl+F                          | Search this folder and its subfolders     |
+| Ctrl+T / Ctrl+W                 | New tab / close tab                       |
+| Ctrl+PgDn / Ctrl+PgUp           | Next / previous tab (also Ctrl+Tab)       |
+| Alt+1 … Alt+9                   | Go to tab N                               |
+| Middle click on a folder        | Open it in a new tab                      |
+| Ctrl+N                          | New window                                |
+| Ctrl+D                          | Bookmark the folder (again: remove)       |
+| Ctrl+I / Alt+Return             | Properties (selection, else the folder)   |
+| F2 with several selected        | Batch rename (template or find/replace)   |
+| Drag on empty space             | Select with a box                         |
+| Drag items                      | Move (same disk) / copy (other disk)      |
+| Ctrl / Shift while dropping     | Force copy / force move                   |
+| Ctrl+1 / Ctrl+2                 | List view / icon view                     |
+| Ctrl+plus / Ctrl+minus / Ctrl+0 | Bigger / smaller / default size           |
+| Ctrl+mouse wheel                | Bigger / smaller                          |
+| Ctrl+click / Shift+click        | Add to selection / select a range         |
+| Ctrl+A                          | Select all                                |
+| Escape                          | Clear the selection (or leave the entry)  |
+| F2                              | Rename                                    |
+| Ctrl+Shift+N                    | New folder                                |
+| Ctrl+C / Ctrl+X / Ctrl+V        | Copy / cut / paste files                  |
+| Delete                          | Move to the Trash                         |
+| Ctrl+Z                          | Restore the last batch moved to the Trash |
+| Ctrl+Shift+C                    | Copy the path(s)                          |
+| Right click / Menu / Shift+F10  | Context menu                              |
+| Typing letters                  | Jump to the first name starting with them |
+
+The sidebar has Recent, Starred, the standard folders, Trash, your
+bookmarks (`~/.config/gtk-3.0/bookmarks`, shared with Nautilus and GTK file
+choosers), Computer and mounted drives (with an Eject button; unmounted
+volumes mount on click). Drop files on a place to move/copy them there (on
+Trash: move to the Trash); drop a folder on empty sidebar space to bookmark
+it. Right click a place for Open in New Tab / Window, Remove from Bookmarks,
+Eject. Star files from the context menu; starred files are listed in
+`~/.local/share/zyft/starred` and shown under Starred with a ★ in the list.
+
+Properties shows type, size (folders are counted live in the background,
+without following links or entering other filesystems), location, dates,
+free space, and for your own files editable permissions (owner / group /
+others access, "allow executing").
+
+Batch rename (F2 on several items) renames with a template
+(`[Original file name]`, `[1, 2, 3]`, `[01, 02, 03]`, `[001, 002, 003]`) or
+find and replace, with a live preview. Extensions are kept. Clashing names
+are shown and block Rename; swaps (a→b, b→a) are handled.
+
+Compress… (zip, tar.xz, tar.gz, tar.zst, 7z) and Extract Here use `bsdtar`
+(libarchive, always installed on Arch). Archives store symlinks as links;
+extraction refuses `..` and absolute paths, never overwrites (a number is
+added), and puts a single top item next to the archive, or several items
+in a folder named after it. Both show progress with Cancel, and a cancelled
+or failed run leaves nothing behind.
+
+Network: Ctrl+L and type `sftp://user@host/path`, `smb://server/share`,
+`ftp://…`, `davs://…`, `nfs://…`; ZYFT mounts it (GTK asks for the password)
+and opens it. Bookmark it with Ctrl+D. The Network place lists shares found
+on the local network.
+
+The context menu also has Open With… and Open Terminal Here (`$TERMINAL`,
+else `xdg-terminal-exec`, else `alacritty`, started in the current folder).
+
+## File operations and safety
+
+- Nothing is ever deleted permanently: Delete moves to the Trash, and
+  Replace in the conflict dialog moves the existing item to the Trash.
+- Name conflicts always ask: Replace / Skip / Keep Both ("name (2).ext"),
+  with "apply to all". Copying into the same folder makes a numbered copy
+  without asking.
+- Symlinks are copied as links, never followed.
+- New content is written under a hidden temporary name
+  (`.zyft-partial-…`) in the destination and renamed when complete, so a
+  cancelled or failed copy never leaves a partial item under the real name.
+- A move within one filesystem is a rename. Across filesystems it copies,
+  verifies (types, sizes, link targets, folder contents) and only then
+  removes the source; if anything fails the source is kept.
+- All file work runs in worker threads; the UI shows a progress bar with
+  Cancel for anything over 250 ms, and errors in a dialog or the status bar.
+- The clipboard holds `text/uri-list`, `x-special/gnome-copied-files`
+  (keeps cut vs copy) and plain text, so copy/paste works with Nautilus,
+  Thunar and terminals.
+
+## Configuration
+
+`~/.config/zyft/config.toml` (optional; missing means defaults):
+
+```toml
+show_hidden = false            # Ctrl+H toggles and saves this
+start_dir = "~/Documents"      # folder for `zyft` without PATH
+view = "list"                  # "list" or "grid" (icons); saved on change
+list_zoom = 0                  # 0..4, saved on change
+grid_zoom = 1                  # 0..4, saved on change
+```
+
+ZYFT rewrites only the lines it changes, so comments and other keys stay.
+The file is read once at startup; with `zyft --daemon` running, restart the
+daemon after editing it by hand.
+
+## Logging
+
+`RUST_LOG=info zyft` logs `startup_ms` (process start, or command receipt for
+a running instance, to the first frame drawn) with `kind=cold|warm`, and
+`list_ms` when a folder finishes loading.
+
+## Performance
+
+Measured on the dev machine (Omarchy, Hyprland), release build. Re-run in
+the VM with the scripts below.
+
+### Startup (`scripts/bench_startup.sh`)
+
+10 launches each, opening `$HOME`. "Window mapped" is measured the same way
+for both apps: from spawning the process to Hyprland's `openwindow` event.
+"startup_ms" is ZYFT's own log (process start, or command receipt for the
+daemon, to the first frame drawn).
+
+| App        | Start               | Window mapped (median) | startup_ms (median) |
+|------------|---------------------|-----------------------:|--------------------:|
+| ZYFT       | cold                |                 130 ms |              111 ms |
+| ZYFT       | warm (`--daemon`)   |                  32 ms |               12 ms |
+| Nautilus   | cold                |                 270 ms |                   – |
+| Nautilus   | warm (service)      |                  62 ms |                   – |
+
+Targets: cold under 300 ms, warm under 50 ms. Both met.
+
+The very first launch of a newly built binary can take about 2 s (the GPU
+shader cache is rebuilt); later launches are fast.
+
+### Renderer
+
+`GSK_RENDERER=<r> scripts/bench_startup.sh --no-nautilus`:
+
+| GSK_RENDERER | Cold mapped | Cold startup_ms | Warm mapped | Warm startup_ms |
+|--------------|------------:|----------------:|------------:|----------------:|
+| default      |      129 ms |          108 ms |       30 ms |            9 ms |
+| ngl          |      127 ms |          107 ms |       30 ms |            9 ms |
+| gl           |      126 ms |          105 ms |       32 ms |            9 ms |
+| vulkan       |      127 ms |          107 ms |       31 ms |            9 ms |
+| cairo        |       74 ms |           56 ms |       40 ms |           19 ms |
+
+Cairo starts a new process about 50 ms faster (no GPU setup) but opens
+windows from the daemon about 10 ms slower and renders in software (more CPU
+while scrolling large folders). No renderer is clearly faster overall, so
+ZYFT keeps GTK's default; the GPU renderers are equivalent. Without the
+daemon, `GSK_RENDERER=cairo zyft` is the fastest cold start.
+
+### Memory and idle CPU (`scripts/measure_idle.sh [DIR]`)
+
+PSS from `/proc/<pid>/smaps_rollup`, CPU over 10 s of idling:
+
+| Folder shown                       | PSS      | RSS      | Idle CPU |
+|------------------------------------|---------:|---------:|---------:|
+| `$HOME` (67 entries)               | 66 MiB   | 107 MiB  | 0.00 %   |
+| `/tmp/zyft-big` (50,004 entries)   | 128 MiB  | 169 MiB  | 0.00 %   |
+
+### Large folders and live updates
+
+- `/tmp/zyft-big` (50,004 entries, from `scripts/make_big_dir.sh`): listed and
+  sorted in about 300 ms, longest main loop stall 35 ms; the list scrolls
+  while it loads.
+- File monitor events are collected for 150 ms and applied as one model
+  update; more than 500 changes in one batch re-list the folder instead.
+  Creating, touching and then deleting 50,000 files in the folder being
+  shown: longest main loop stall about 90 ms. (GTK's built-in
+  `DirectoryList` monitoring froze the UI for up to 5.8 s on the same test.)
+
+## Known limitations
+
+- "Open With" is a small built-in dialog: `gtk::AppChooserDialog` is
+  deprecated since GTK 4.10, and `gtk::FileLauncher`'s "always ask" needs an
+  xdg-desktop-portal app chooser.
+
+- Entering a folder from the keyboard selects its first row (GTK needs a
+  selection to put the keyboard cursor there; with only focus, the first
+  Down press selects instead of moving).
+
+- Name sorting folds common Latin accents (é → e) but is not full locale
+  collation.
+- The Trash view does not update live (creating a monitor for a gvfs
+  location is a synchronous D-Bus call); press F5.
+- If the folder being shown is renamed, ZYFT goes to its parent instead of
+  following the new name (inotify does not report the new name).
+- Trash needs a trash folder on the item's filesystem: on tmpfs (`/tmp`)
+  and some removable or network filesystems GIO refuses, and ZYFT reports
+  the error and keeps the file.
+- The only permanent delete is "Empty Trash…" (status bar button in the
+  Trash, right click in the Trash or on the Trash place), always after a
+  confirmation. It deletes from the trash folders directly
+  (`~/.local/share/Trash` and `.Trash-$UID` on other local mounts), never
+  following symlinks.
+- Restoring (Ctrl+Z) also works on the trash folders directly, not through
+  `trash:///`: gvfsd-trash stops listing an item trashed again under a name
+  that was restored through it. If items trashed before this fix are
+  missing from the Trash view, run `pkill -x gvfsd-trash` once (it restarts
+  on demand and re-reads the trash).
+- Thumbnails come from the installed thumbnailers
+  (`/usr/share/thumbnailers`: glycin for images, ffmpegthumbnailer for
+  video, papers for PDF...) and the shared `~/.cache/thumbnails` cache, for
+  local files only. In the list they show from the third zoom step up.
+- Search matches names (all words, case and accents ignored), not file
+  contents; it stays on the folder's filesystem, skips hidden folders unless
+  hidden files are shown, and stops at 5,000 results.
+- Bookmarks, starred files and drives load after the first frame, so the
+  sidebar fills in a moment after the window shows.
+- Starred files are tracked by URI: a starred file that is moved or renamed
+  outside ZYFT drops out of Starred (Nautilus uses Tracker for this).
+- Recent comes from GTK's recently-used list (`recent:///`); items open,
+  copy and trash as the real files.
+- Password-protected archives cannot be extracted yet (an error says so).
+- Archive progress: extraction follows how far bsdtar has read the
+  archive; compression counts entries.
+- Sorting in the icon view uses the view menu (☰); column headers are in
+  the list.
+- Ctrl+Z only restores the last batch moved to the Trash from that window,
+  and only while those items are still in the Trash. It never overwrites a
+  file that took the name meanwhile.
+- One file operation at a time per window; paste always goes into the
+  folder being shown (not into a selected folder).
+- Copy progress counts files and bytes; a move within one filesystem is a
+  single rename and shows no per-file progress.
+- Type to find matches the start of names only, in the current folder.
+- `start_dir` and other config keys are read when the first instance starts;
+  restart the daemon after editing the file by hand.
+- Copy verification compares sizes and structure, not file contents.

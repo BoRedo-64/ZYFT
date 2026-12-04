@@ -1,0 +1,180 @@
+//! ZYFT: a fast, lightweight GTK4 file manager.
+//!
+//! App setup: single instance (`dev.zyft.Zyft`), `--daemon` resident mode,
+//! command line handling and global keybindings.
+
+mod clipboard;
+mod config;
+mod dialogs;
+mod history;
+mod open_with;
+mod places;
+mod properties;
+mod search;
+mod sidebar;
+mod thumbs;
+mod view;
+mod window;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use gtk::prelude::*;
+use gtk::{gio, glib};
+use tracing_subscriber::EnvFilter;
+
+pub const APP_ID: &str = "dev.zyft.Zyft";
+
+const USAGE: &str = "\
+Usage: zyft [--daemon] [PATH]
+
+  PATH        Folder to open (default: start_dir from the config, or $HOME)
+  --daemon    Start a hidden resident instance so later windows open instantly
+  -h, --help  Show this help
+";
+
+/// Taken as the very first thing in `main`, used for the cold `startup_ms`.
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+/// Set once the daemon hold is taken, so a second `--daemon` is a no-op.
+static DAEMON_HELD: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// `start_dir` from the config, read once at startup.
+    static START_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn main() -> glib::ExitCode {
+    PROCESS_START.get_or_init(Instant::now);
+
+    // Validate options locally so errors and help print in the caller's terminal,
+    // before anything is forwarded to a running instance.
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--daemon") => {}
+            Some("-h" | "--help") => {
+                print!("{USAGE}");
+                return glib::ExitCode::SUCCESS;
+            }
+            Some(opt) if opt.starts_with('-') && opt.len() > 1 => {
+                eprint!("zyft: unknown option '{opt}'\n\n{USAGE}");
+                return glib::ExitCode::FAILURE;
+            }
+            _ => {}
+        }
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .init();
+
+    let app = gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+
+    app.connect_startup(|app| {
+        // One small read; a missing file means defaults.
+        let config = config::load();
+        let show_hidden =
+            gio::SimpleAction::new_stateful("show-hidden", None, &config.show_hidden.to_variant());
+        app.add_action(&show_hidden);
+        config::set_view_prefs(config.view_prefs());
+        START_DIR.with(|d| d.replace(config.start_dir));
+        app.set_accels_for_action("win.toggle-hidden", &["<Control>h"]);
+
+        app.set_accels_for_action("win.edit-location", &["<Control>l"]);
+        app.set_accels_for_action("win.back", &["<Alt>Left", "Back"]);
+        app.set_accels_for_action("win.forward", &["<Alt>Right", "Forward"]);
+        // Backspace for "up" lives on the file list only (see window.rs).
+        app.set_accels_for_action("win.up", &["<Alt>Up"]);
+        app.set_accels_for_action("win.refresh", &["F5", "<Control>r"]);
+
+        // File operations. Text entries handle these keys first, so Ctrl+C
+        // in the path or rename entry still copies text.
+        app.set_accels_for_action("win.copy", &["<Control>c"]);
+        app.set_accels_for_action("win.cut", &["<Control>x"]);
+        app.set_accels_for_action("win.paste", &["<Control>v"]);
+        app.set_accels_for_action("win.rename", &["F2"]);
+        app.set_accels_for_action("win.trash", &["Delete", "KP_Delete"]);
+        app.set_accels_for_action("win.undo-trash", &["<Control>z"]);
+        app.set_accels_for_action("win.new-folder", &["<Control><Shift>n"]);
+        app.set_accels_for_action("win.copy-path", &["<Control><Shift>c"]);
+
+        // View: list or icons, zoom.
+        app.set_accels_for_action("win.search", &["<Control>f"]);
+        app.set_accels_for_action("win.bookmark", &["<Control>d"]);
+        app.set_accels_for_action("win.properties", &["<Control>i", "<Alt>Return"]);
+
+        // Tabs and windows.
+        app.set_accels_for_action("win.new-tab", &["<Control>t"]);
+        app.set_accels_for_action("win.close-tab", &["<Control>w"]);
+        app.set_accels_for_action("win.next-tab", &["<Control>Page_Down", "<Control>Tab"]);
+        app.set_accels_for_action(
+            "win.previous-tab",
+            &["<Control>Page_Up", "<Control><Shift>ISO_Left_Tab"],
+        );
+        app.set_accels_for_action("win.new-window", &["<Control>n"]);
+        for n in 1..=9 {
+            app.set_accels_for_action(&format!("win.goto-tab({n})"), &[&format!("<Alt>{n}")]);
+        }
+        app.set_accels_for_action("win.view-mode::list", &["<Control>1"]);
+        app.set_accels_for_action("win.view-mode::grid", &["<Control>2"]);
+        app.set_accels_for_action(
+            "win.zoom-in",
+            &["<Control>plus", "<Control>equal", "<Control>KP_Add"],
+        );
+        app.set_accels_for_action("win.zoom-out", &["<Control>minus", "<Control>KP_Subtract"]);
+        app.set_accels_for_action("win.zoom-reset", &["<Control>0", "<Control>KP_0"]);
+    });
+    app.connect_command_line(on_command_line);
+
+    app.run()
+}
+
+/// Runs in the primary instance, for its own command line and for every
+/// command line forwarded over D-Bus by later `zyft` invocations.
+fn on_command_line(app: &gtk::Application, cmd: &gio::ApplicationCommandLine) -> glib::ExitCode {
+    let received = Instant::now();
+    let mut daemon = false;
+    let mut target: Option<gio::File> = None;
+
+    for arg in cmd.arguments().iter().skip(1) {
+        if arg.to_str() == Some("--daemon") {
+            daemon = true;
+        } else {
+            // Options were validated in `main`. Paths are resolved against
+            // the caller's working directory, also when forwarded.
+            target = Some(cmd.create_file_for_arg(arg));
+        }
+    }
+
+    if daemon {
+        if !DAEMON_HELD.swap(true, Ordering::SeqCst) {
+            // Keep the process alive forever, even with no windows open.
+            std::mem::forget(app.hold());
+            tracing::info!("daemon mode: holding application");
+        }
+        return glib::ExitCode::SUCCESS;
+    }
+
+    let location = target.unwrap_or_else(|| {
+        let dir = START_DIR
+            .with(|d| d.borrow().clone())
+            .unwrap_or_else(glib::home_dir);
+        gio::File::for_path(dir)
+    });
+    let (start, kind) = if cmd.is_remote() {
+        (received, window::StartKind::Warm)
+    } else {
+        (
+            PROCESS_START.get().copied().unwrap_or(received),
+            window::StartKind::Cold,
+        )
+    };
+    window::ZyftWindow::open(app, location, start, kind);
+    glib::ExitCode::SUCCESS
+}

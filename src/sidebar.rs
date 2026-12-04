@@ -1,0 +1,561 @@
+//! Sidebar: places (Recent, Starred, Home, XDG folders, Trash), bookmarks,
+//! and devices (the filesystem, mounted drives with Eject, unmounted
+//! volumes). Rows accept dropped files; right click opens a menu.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gtk::prelude::*;
+use gtk::{gdk, gio, glib, pango};
+
+use crate::places::{self, Device};
+
+/// Location of the Starred view (not a real GIO scheme).
+pub const STARRED_URI: &str = "starred:///";
+
+/// What the sidebar asks of its tab.
+pub struct Callbacks {
+    pub navigate: Box<dyn Fn(gio::File)>,
+    pub open_in_new_tab: Box<dyn Fn(gio::File)>,
+    pub open_in_new_window: Box<dyn Fn(gio::File)>,
+    /// Files dropped on a place, with the keyboard modifiers at drop time.
+    pub drop: Box<dyn Fn(Vec<gio::File>, gio::File, gdk::ModifierType)>,
+    pub error: Box<dyn Fn(String)>,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Place,
+    Bookmark,
+    Mount(gio::Mount),
+    Volume(gio::Volume),
+}
+
+#[derive(Clone)]
+struct Entry {
+    label: String,
+    icon: gio::Icon,
+    file: Option<gio::File>,
+    kind: Kind,
+    section: u8,
+}
+
+struct Inner {
+    list: gtk::ListBox,
+    entries: RefCell<Vec<Entry>>,
+    /// The tab's location; its place (if any) is highlighted.
+    current: RefCell<Option<gio::File>>,
+    syncing: Cell<bool>,
+    callbacks: Callbacks,
+}
+
+pub struct Sidebar {
+    widget: gtk::ScrolledWindow,
+    inner: Rc<Inner>,
+    handler: Cell<Option<glib::SignalHandlerId>>,
+}
+
+impl Drop for Sidebar {
+    fn drop(&mut self) {
+        if let Some(id) = self.handler.take() {
+            places::disconnect(id);
+        }
+    }
+}
+
+impl Sidebar {
+    pub fn new(callbacks: Callbacks) -> Self {
+        let list = gtk::ListBox::new();
+        list.add_css_class("navigation-sidebar");
+        list.set_selection_mode(gtk::SelectionMode::Single);
+        list.set_header_func(|row, before| {
+            let new_section = before.is_some_and(|b| b.widget_name() != row.widget_name());
+            if new_section {
+                if row.header().is_none() {
+                    row.set_header(Some(&gtk::Separator::new(gtk::Orientation::Horizontal)));
+                }
+            } else {
+                row.set_header(None::<&gtk::Widget>);
+            }
+        });
+        let inner = Rc::new(Inner {
+            list: list.clone(),
+            entries: RefCell::default(),
+            current: RefCell::default(),
+            syncing: Cell::new(false),
+            callbacks,
+        });
+        inner.rebuild();
+
+        let weak = Rc::downgrade(&inner);
+        list.connect_row_activated(move |_, row| {
+            if let Some(inner) = weak.upgrade() {
+                inner.activate(row.index());
+            }
+        });
+
+        // GTK selects a row when it gets keyboard focus (e.g. when focus
+        // falls out of the file list). Put the highlight back.
+        let weak = Rc::downgrade(&inner);
+        list.connect_row_selected(move |_, _| {
+            let Some(inner) = weak.upgrade() else { return };
+            if inner.syncing.get() {
+                return;
+            }
+            let weak = Rc::downgrade(&inner);
+            glib::idle_add_local_once(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.sync_highlight();
+                }
+            });
+        });
+
+        inner.install_menu();
+        inner.install_drop_to_bookmark();
+
+        let weak = Rc::downgrade(&inner);
+        let handler = places::connect_changed(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.rebuild();
+            }
+        });
+
+        let widget = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&list)
+            .width_request(160)
+            .build();
+
+        Self {
+            widget,
+            inner,
+            handler: Cell::new(Some(handler)),
+        }
+    }
+
+    pub fn widget(&self) -> &gtk::ScrolledWindow {
+        &self.widget
+    }
+
+    /// Highlights the place matching `location`, or nothing if none matches.
+    pub fn select_location(&self, location: &gio::File) {
+        self.inner.current.replace(Some(location.clone()));
+        self.inner.sync_highlight();
+    }
+}
+
+impl Inner {
+    fn rebuild(self: &Rc<Self>) {
+        let entries = entries();
+        self.syncing.set(true);
+        while let Some(row) = self.list.row_at_index(0) {
+            self.list.remove(&row);
+        }
+        for entry in &entries {
+            self.list.append(&self.make_row(entry));
+        }
+        self.entries.replace(entries);
+        self.syncing.set(false);
+        self.sync_highlight();
+    }
+
+    fn make_row(self: &Rc<Self>, entry: &Entry) -> gtk::ListBoxRow {
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row_box.append(&gtk::Image::from_gicon(&entry.icon));
+        let label = gtk::Label::builder()
+            .label(&entry.label)
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::End)
+            .build();
+        row_box.append(&label);
+        if let Kind::Mount(mount) = &entry.kind {
+            if mount.can_eject() || mount.can_unmount() {
+                let eject = gtk::Button::from_icon_name("media-eject-symbolic");
+                eject.add_css_class("flat");
+                eject.set_valign(gtk::Align::Center);
+                eject.set_tooltip_text(Some(if mount.can_eject() { "Eject" } else { "Unmount" }));
+                let (weak, mount) = (Rc::downgrade(self), mount.clone());
+                eject.connect_clicked(move |_| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.eject(&mount);
+                    }
+                });
+                row_box.append(&eject);
+            }
+        }
+        let row = gtk::ListBoxRow::new();
+        row.set_child(Some(&row_box));
+        row.set_widget_name(&format!("section-{}", entry.section));
+        if let Some(file) = &entry.file {
+            row.set_tooltip_text(Some(&file.parse_name()));
+        }
+
+        // Drop files on a place: copy/move into it (trash for Trash).
+        if let Some(dest) = entry.file.clone().filter(|f| !is_virtual(f)) {
+            let target = gtk::DropTarget::new(
+                gdk::FileList::static_type(),
+                gdk::DragAction::COPY | gdk::DragAction::MOVE,
+            );
+            let weak = Rc::downgrade(self);
+            target.connect_drop(move |target, value, _, _| {
+                let (Some(inner), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>())
+                else {
+                    return false;
+                };
+                (inner.callbacks.drop)(list.files(), dest.clone(), target.current_event_state());
+                true
+            });
+            row.add_controller(target);
+        }
+        row
+    }
+
+    fn sync_highlight(&self) {
+        let current = self.current.borrow().clone();
+        let index = current.and_then(|loc| {
+            self.entries
+                .borrow()
+                .iter()
+                .position(|e| e.file.as_ref().is_some_and(|f| f.equal(&loc)))
+        });
+        self.syncing.set(true);
+        match index
+            .and_then(|i| i32::try_from(i).ok())
+            .and_then(|i| self.list.row_at_index(i))
+        {
+            Some(row) => self.list.select_row(Some(&row)),
+            None => self.list.unselect_all(),
+        }
+        self.syncing.set(false);
+    }
+
+    fn entry(&self, index: i32) -> Option<Entry> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.entries.borrow().get(i).cloned())
+    }
+
+    fn activate(self: &Rc<Self>, index: i32) {
+        let Some(entry) = self.entry(index) else { return };
+        match (&entry.kind, entry.file) {
+            (Kind::Volume(volume), _) => self.mount_and_open(volume),
+            (_, Some(file)) => (self.callbacks.navigate)(file),
+            _ => {}
+        }
+    }
+
+    fn window(&self) -> Option<gtk::Window> {
+        self.list.root().and_downcast::<gtk::Window>()
+    }
+
+    fn mount_and_open(self: &Rc<Self>, volume: &gio::Volume) {
+        let op = gtk::MountOperation::new(self.window().as_ref());
+        let (weak, volume) = (Rc::downgrade(self), volume.clone());
+        glib::spawn_future_local(async move {
+            let result = volume
+                .mount_future(gio::MountMountFlags::NONE, Some(&op))
+                .await;
+            let Some(inner) = weak.upgrade() else { return };
+            match result {
+                Ok(()) => {
+                    if let Some(root) = volume.get_mount().map(|m| m.root()) {
+                        (inner.callbacks.navigate)(root);
+                    }
+                }
+                Err(e) if e.matches(gio::IOErrorEnum::FailedHandled) => {}
+                Err(e) => (inner.callbacks.error)(format!(
+                    "Cannot mount {}: {}",
+                    volume.name(),
+                    e.message()
+                )),
+            }
+        });
+    }
+
+    fn eject(self: &Rc<Self>, mount: &gio::Mount) {
+        let op = gtk::MountOperation::new(self.window().as_ref());
+        let (weak, mount) = (Rc::downgrade(self), mount.clone());
+        glib::spawn_future_local(async move {
+            let flags = gio::MountUnmountFlags::NONE;
+            let result = if mount.can_eject() {
+                mount.eject_with_operation_future(flags, Some(&op)).await
+            } else {
+                mount.unmount_with_operation_future(flags, Some(&op)).await
+            };
+            if let (Err(e), Some(inner)) = (result, weak.upgrade()) {
+                if !e.matches(gio::IOErrorEnum::FailedHandled) {
+                    (inner.callbacks.error)(format!(
+                        "Cannot eject {}: {}",
+                        mount.name(),
+                        e.message()
+                    ));
+                }
+            }
+        });
+    }
+
+    /// Right click on a row: open in new tab/window, and per kind: Empty
+    /// Trash, Remove from Bookmarks, Eject.
+    fn install_menu(self: &Rc<Self>) {
+        let group = gio::SimpleActionGroup::new();
+        type EntryFn = fn(&Rc<Inner>, Entry);
+        let actions: [(&str, EntryFn); 4] = [
+            ("open-tab", |inner, e| {
+                if let Some(f) = e.file {
+                    (inner.callbacks.open_in_new_tab)(f);
+                }
+            }),
+            ("open-window", |inner, e| {
+                if let Some(f) = e.file {
+                    (inner.callbacks.open_in_new_window)(f);
+                }
+            }),
+            ("remove-bookmark", |inner, e| {
+                if let Some(f) = e.file {
+                    let weak = Rc::downgrade(inner);
+                    places::set_bookmarked(&f, false, move |msg| {
+                        if let Some(inner) = weak.upgrade() {
+                            (inner.callbacks.error)(msg);
+                        }
+                    });
+                }
+            }),
+            ("eject", |inner, e| {
+                if let Kind::Mount(m) = e.kind {
+                    inner.eject(&m);
+                }
+            }),
+        ];
+        for (name, handler) in actions {
+            let action = gio::SimpleAction::new(name, Some(glib::VariantTy::INT32));
+            let weak = Rc::downgrade(self);
+            action.connect_activate(move |_, index| {
+                let Some(inner) = weak.upgrade() else { return };
+                if let Some(entry) = index.and_then(|i| i.get::<i32>()).and_then(|i| inner.entry(i)) {
+                    handler(&inner, entry);
+                }
+            });
+            group.add_action(&action);
+        }
+        self.list.insert_action_group("sidebar", Some(&group));
+
+        let click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .build();
+        let weak = Rc::downgrade(self);
+        click.connect_pressed(move |gesture, _, x, y| {
+            let Some(inner) = weak.upgrade() else { return };
+            let Some(row) = inner.list.row_at_y(y as i32) else { return };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            inner.show_menu(row.index(), x, y);
+        });
+        self.list.add_controller(click);
+    }
+
+    /// Right-click menu for the row at `index`, pointing at (x, y).
+    fn show_menu(self: &Rc<Self>, index: i32, x: f64, y: f64) {
+        let Some(entry) = self.entry(index) else { return };
+        let menu = gio::Menu::new();
+        let item = |label: &str, action: &str| {
+            let i = gio::MenuItem::new(Some(label), None);
+            i.set_action_and_target_value(Some(action), Some(&index.to_variant()));
+            i
+        };
+        let open = gio::Menu::new();
+        if entry.file.is_some() {
+            open.append_item(&item("Open in New Tab", "sidebar.open-tab"));
+            open.append_item(&item("Open in New Window", "sidebar.open-window"));
+        }
+        menu.append_section(None, &open);
+        let extra = gio::Menu::new();
+        match &entry.kind {
+            Kind::Bookmark => {
+                extra.append_item(&item("Remove from Bookmarks", "sidebar.remove-bookmark"))
+            }
+            Kind::Mount(m) if m.can_eject() || m.can_unmount() => {
+                let label = if m.can_eject() { "Eject" } else { "Unmount" };
+                extra.append_item(&item(label, "sidebar.eject"));
+            }
+            _ => {}
+        }
+        if entry
+            .file
+            .as_ref()
+            .is_some_and(|f| f.has_uri_scheme("trash"))
+        {
+            extra.append(Some("Empty Trash…"), Some("win.empty-trash"));
+        }
+        menu.append_section(None, &extra);
+        if menu.n_items() == 0 {
+            return;
+        }
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_has_arrow(false);
+        popover.set_halign(gtk::Align::Start);
+        // Parented to the row (not the list inside the scrolled window, where
+        // GTK sized the menu too short and made it scroll).
+        let Some(row) = self.list.row_at_index(index) else { return };
+        let at = self
+            .list
+            .compute_point(&row, &gtk::graphene::Point::new(x as f32, y as f32))
+            .unwrap_or_else(|| gtk::graphene::Point::new(x as f32, y as f32));
+        popover.set_parent(&row);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+        popover.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        popover.popup();
+    }
+
+    /// Dropping folders on the sidebar outside a row bookmarks them.
+    fn install_drop_to_bookmark(self: &Rc<Self>) {
+        let target = gtk::DropTarget::new(
+            gdk::FileList::static_type(),
+            gdk::DragAction::COPY | gdk::DragAction::MOVE,
+        );
+        let weak = Rc::downgrade(self);
+        target.connect_drop(move |_, value, _, _| {
+            let (Some(inner), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
+                return false;
+            };
+            let weak = Rc::downgrade(&inner);
+            let files = list.files();
+            glib::spawn_future_local(async move {
+                for file in files {
+                    let is_dir = file
+                        .query_info_future(
+                            "standard::type",
+                            gio::FileQueryInfoFlags::NONE,
+                            glib::Priority::DEFAULT,
+                        )
+                        .await
+                        .is_ok_and(|i| i.file_type() == gio::FileType::Directory);
+                    if is_dir {
+                        let weak = weak.clone();
+                        places::set_bookmarked(&file, true, move |msg| {
+                            if let Some(inner) = weak.upgrade() {
+                                (inner.callbacks.error)(msg);
+                            }
+                        });
+                    }
+                }
+            });
+            true
+        });
+        self.list.add_controller(target);
+    }
+}
+
+/// Recent and Starred are views, not folders to drop into.
+fn is_virtual(file: &gio::File) -> bool {
+    file.has_uri_scheme("recent") || file.has_uri_scheme("network") || file.uri() == STARRED_URI
+}
+
+fn themed(name: &str) -> gio::Icon {
+    gio::ThemedIcon::new(name).upcast()
+}
+
+fn entries() -> Vec<Entry> {
+    let home = glib::home_dir();
+    let xdg = |dir: glib::UserDirectory, fallback: &str| -> PathBuf {
+        match glib::user_special_dir(dir) {
+            // XDG sets unconfigured folders to $HOME itself; ignore those.
+            Some(path) if path != home => path,
+            _ => home.join(fallback),
+        }
+    };
+    let place = |label: &str, icon: &str, file: gio::File| Entry {
+        label: label.to_owned(),
+        icon: themed(icon),
+        file: Some(file),
+        kind: Kind::Place,
+        section: 0,
+    };
+    let mut out = vec![
+        place("Recent", "document-open-recent-symbolic", gio::File::for_uri("recent:///")),
+        place("Starred", "starred-symbolic", gio::File::for_uri(STARRED_URI)),
+        place("Home", "user-home-symbolic", gio::File::for_path(&home)),
+        place(
+            "Documents",
+            "folder-documents-symbolic",
+            gio::File::for_path(xdg(glib::UserDirectory::Documents, "Documents")),
+        ),
+        place(
+            "Downloads",
+            "folder-download-symbolic",
+            gio::File::for_path(xdg(glib::UserDirectory::Downloads, "Downloads")),
+        ),
+        place(
+            "Pictures",
+            "folder-pictures-symbolic",
+            gio::File::for_path(xdg(glib::UserDirectory::Pictures, "Pictures")),
+        ),
+        place(
+            "Music",
+            "folder-music-symbolic",
+            gio::File::for_path(xdg(glib::UserDirectory::Music, "Music")),
+        ),
+        place(
+            "Videos",
+            "folder-videos-symbolic",
+            gio::File::for_path(xdg(glib::UserDirectory::Videos, "Videos")),
+        ),
+        place("Trash", "user-trash-symbolic", gio::File::for_uri("trash:///")),
+    ];
+    for b in places::bookmarks() {
+        let file = gio::File::for_uri(&b.uri);
+        let label = b.label.clone().unwrap_or_else(|| {
+            file.basename()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.parse_name().to_string())
+        });
+        let icon = if file.path().is_some() {
+            "folder-symbolic"
+        } else {
+            "folder-remote-symbolic"
+        };
+        out.push(Entry {
+            label,
+            icon: themed(icon),
+            file: Some(file),
+            kind: Kind::Bookmark,
+            section: 1,
+        });
+    }
+    out.push(Entry {
+        label: "Computer".to_owned(),
+        icon: themed("drive-harddisk-symbolic"),
+        file: Some(gio::File::for_path("/")),
+        kind: Kind::Place,
+        section: 2,
+    });
+    out.push(Entry {
+        label: "Network".to_owned(),
+        icon: themed("network-workgroup-symbolic"),
+        file: Some(gio::File::for_uri("network:///")),
+        kind: Kind::Place,
+        section: 2,
+    });
+    for device in places::devices() {
+        match device {
+            Device::Mount(mount) => out.push(Entry {
+                label: mount.name().to_string(),
+                icon: mount.symbolic_icon(),
+                file: Some(mount.root()),
+                kind: Kind::Mount(mount),
+                section: 2,
+            }),
+            Device::Volume(volume) => out.push(Entry {
+                label: volume.name().to_string(),
+                icon: volume.symbolic_icon(),
+                file: None,
+                kind: Kind::Volume(volume),
+                section: 2,
+            }),
+        }
+    }
+    out
+}
