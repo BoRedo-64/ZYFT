@@ -182,6 +182,41 @@ pub fn set_bookmarked(file: &gio::File, on: bool, on_error: impl Fn(String) + 's
     });
     let Some(text) = saved else { return };
     changed();
+    save_bookmarks(text, on_error);
+}
+
+/// Moves the bookmark `uri` to position `to` among the bookmarks (it takes
+/// that bookmark's place) and saves the file.
+pub fn move_bookmark(uri: &str, to: usize, on_error: impl Fn(String) + 'static) {
+    let saved = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let from = s.bookmarks.iter().position(|b| b.uri == uri)?;
+        move_item(&mut s.bookmarks, from, to).then(|| serialize_bookmarks(&s.bookmarks))
+    });
+    let Some(text) = saved else { return };
+    changed();
+    save_bookmarks(text, on_error);
+}
+
+/// Gives the bookmark `uri` a custom name; an empty or blank one brings
+/// back the folder's own name. Line breaks become spaces (one per line).
+pub fn rename_bookmark(uri: &str, label: &str, on_error: impl Fn(String) + 'static) {
+    let label = clean_label(label);
+    let saved = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let b = s.bookmarks.iter_mut().find(|b| b.uri == uri)?;
+        if b.label == label {
+            return None;
+        }
+        b.label = label;
+        Some(serialize_bookmarks(&s.bookmarks))
+    });
+    let Some(text) = saved else { return };
+    changed();
+    save_bookmarks(text, on_error);
+}
+
+fn save_bookmarks(text: String, on_error: impl Fn(String) + 'static) {
     glib::spawn_future_local(async move {
         let file = bookmarks_file();
         if let Some(dir) = file.parent() {
@@ -265,6 +300,30 @@ pub fn devices() -> Vec<Device> {
     out
 }
 
+/// Moves `v[from]` to index `to` (clamped). Returns false if nothing moved.
+pub fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) -> bool {
+    if from >= v.len() || v.is_empty() {
+        return false;
+    }
+    let to = to.min(v.len() - 1);
+    if from == to {
+        return false;
+    }
+    let item = v.remove(from);
+    v.insert(to, item);
+    true
+}
+
+/// A bookmark name as stored: trimmed, one line, None if blank.
+pub fn clean_label(label: &str) -> Option<String> {
+    let one_line: String = label
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = one_line.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// `uri [label]` lines; blank and malformed lines are skipped.
 pub fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
     text.lines()
@@ -308,12 +367,44 @@ mod tests {
         let text = "file:///home/u/Projects\nfile:///home/u/a%20b My Stuff\n\ngarbage\nsftp://host/x Server \n";
         let b = parse_bookmarks(text);
         assert_eq!(b.len(), 3);
-        assert_eq!(b[0], Bookmark { uri: "file:///home/u/Projects".into(), label: None });
+        assert_eq!(
+            b[0],
+            Bookmark {
+                uri: "file:///home/u/Projects".into(),
+                label: None
+            }
+        );
         assert_eq!(b[1].label.as_deref(), Some("My Stuff"));
         assert_eq!(b[2].label.as_deref(), Some("Server"));
         assert_eq!(
             serialize_bookmarks(&b),
             "file:///home/u/Projects\nfile:///home/u/a%20b My Stuff\nsftp://host/x Server\n"
         );
+    }
+
+    #[test]
+    fn moving_items() {
+        let mut v = vec!['a', 'b', 'c', 'd'];
+        assert!(move_item(&mut v, 0, 2)); // down: takes c's place
+        assert_eq!(v, ['b', 'c', 'a', 'd']);
+        assert!(move_item(&mut v, 3, 0)); // up: takes b's place
+        assert_eq!(v, ['d', 'b', 'c', 'a']);
+        assert!(move_item(&mut v, 0, 99)); // clamped to the end
+        assert_eq!(v, ['b', 'c', 'a', 'd']);
+        assert!(!move_item(&mut v, 1, 1));
+        assert!(!move_item(&mut v, 9, 0));
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(clean_label("  Work  "), Some("Work".to_owned()));
+        assert_eq!(clean_label("   "), None);
+        assert_eq!(clean_label("a\nb"), Some("a b".to_owned()));
+        // A renamed bookmark survives a save and reload.
+        let b = vec![Bookmark {
+            uri: "file:///x".into(),
+            label: clean_label("My Work"),
+        }];
+        assert_eq!(parse_bookmarks(&serialize_bookmarks(&b)), b);
     }
 }

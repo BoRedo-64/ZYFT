@@ -24,7 +24,8 @@ impl ZyftWindow {
     pub(super) fn install_network(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         self.model.loader.connect_error_notify(move |loader| {
-            let (Some(this), Some(err), Some(file)) = (weak.upgrade(), loader.error(), loader.file())
+            let (Some(this), Some(err), Some(file)) =
+                (weak.upgrade(), loader.error(), loader.file())
             else {
                 return;
             };

@@ -73,45 +73,15 @@ impl ZyftWindow {
         renames: Vec<(String, String)>,
         taken: HashSet<OsString>,
     ) {
-        let steps = batch::order(&renames, |n| taken.contains(&OsString::from(n)));
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            // current name -> original name, for items moved aside.
-            let mut aside: Vec<(String, String)> = Vec::new();
-            let mut error = None;
-            for step in &steps {
-                let result = dir
-                    .child(&step.from)
-                    .set_display_name_future(&step.to, glib::Priority::DEFAULT)
-                    .await;
-                match result {
-                    Ok(_) => {
-                        if let Some(i) = aside.iter().position(|(cur, _)| *cur == step.from) {
-                            aside.remove(i);
-                        }
-                        if step.to.starts_with(".zyft-rename-") {
-                            aside.push((step.to.clone(), step.from.clone()));
-                        }
-                    }
-                    Err(e) => {
-                        error = Some(format!("Cannot rename “{}”: {}", step.from, e.message()));
-                        break;
-                    }
-                }
-            }
-            // On failure, put items moved aside back under their old names.
-            let mut errors: Vec<String> = error.into_iter().collect();
-            for (cur, orig) in aside {
-                if let Err(e) = dir
-                    .child(&cur)
-                    .set_display_name_future(&orig, glib::Priority::DEFAULT)
-                    .await
-                {
-                    errors.push(format!(
-                        "“{orig}” was left as “{cur}”: {}",
-                        e.message()
-                    ));
-                }
+            let errors =
+                apply_renames(&dir, &renames, |n| taken.contains(&OsString::from(n))).await;
+            if errors.is_empty() {
+                crate::undo::record(crate::undo::Op::Renamed {
+                    dir: dir.uri().to_string(),
+                    pairs: renames.iter().filter(|(f, t)| f != t).cloned().collect(),
+                });
             }
             let Some(this) = weak.upgrade() else { return };
             if this.location.borrow().equal(&dir) {
@@ -142,7 +112,10 @@ impl ZyftWindow {
             }
             if errors.is_empty() {
                 let n = renames.iter().filter(|(f, t)| f != t).count();
-                this.show_info(&format!("Renamed {n} item{}", if n == 1 { "" } else { "s" }));
+                this.show_info(&format!(
+                    "Renamed {n} item{}",
+                    if n == 1 { "" } else { "s" }
+                ));
             } else {
                 dialogs::show_errors(
                     this.window.upcast_ref(),
@@ -152,6 +125,50 @@ impl ZyftWindow {
             }
         });
     }
+}
+
+/// Renames `from -> to` in `dir` in a safe order (swaps go through a
+/// temporary name; never overwrites). On failure, items moved aside get
+/// their old names back. Returns the errors.
+pub(super) async fn apply_renames(
+    dir: &gio::File,
+    renames: &[(String, String)],
+    exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let steps = batch::order(renames, exists);
+    // current name -> original name, for items moved aside.
+    let mut aside: Vec<(String, String)> = Vec::new();
+    let mut errors = Vec::new();
+    for step in &steps {
+        let result = dir
+            .child(&step.from)
+            .set_display_name_future(&step.to, glib::Priority::DEFAULT)
+            .await;
+        match result {
+            Ok(_) => {
+                if let Some(i) = aside.iter().position(|(cur, _)| *cur == step.from) {
+                    aside.remove(i);
+                }
+                if step.to.starts_with(".zyft-rename-") {
+                    aside.push((step.to.clone(), step.from.clone()));
+                }
+            }
+            Err(e) => {
+                errors.push(format!("Cannot rename “{}”: {}", step.from, e.message()));
+                break;
+            }
+        }
+    }
+    for (cur, orig) in aside {
+        if let Err(e) = dir
+            .child(&cur)
+            .set_display_name_future(&orig, glib::Priority::DEFAULT)
+            .await
+        {
+            errors.push(format!("“{orig}” was left as “{cur}”: {}", e.message()));
+        }
+    }
+    errors
 }
 
 fn build(parent: &gtk::Window, items: Vec<Item>, mut taken: HashSet<OsString>) -> Rc<Dialog> {
@@ -321,7 +338,8 @@ impl Dialog {
                 changed += 1;
             }
             if k < PREVIEW_MAX {
-                self.preview.append(&preview_row(&item.name, name, problem.as_ref()));
+                self.preview
+                    .append(&preview_row(&item.name, name, problem.as_ref()));
             }
         }
         if self.items.len() > PREVIEW_MAX {
@@ -347,13 +365,8 @@ impl Dialog {
             ));
         }
         self.rename.set_sensitive(bad == 0 && changed > 0);
-        self.planned.replace(
-            self.items
-                .iter()
-                .map(|i| i.name.clone())
-                .zip(new)
-                .collect(),
-        );
+        self.planned
+            .replace(self.items.iter().map(|i| i.name.clone()).zip(new).collect());
     }
 }
 

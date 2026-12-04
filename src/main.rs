@@ -13,6 +13,7 @@ mod properties;
 mod search;
 mod sidebar;
 mod thumbs;
+mod undo;
 mod view;
 mod window;
 
@@ -100,7 +101,8 @@ fn main() -> glib::ExitCode {
         app.set_accels_for_action("win.paste", &["<Control>v"]);
         app.set_accels_for_action("win.rename", &["F2"]);
         app.set_accels_for_action("win.trash", &["Delete", "KP_Delete"]);
-        app.set_accels_for_action("win.undo-trash", &["<Control>z"]);
+        app.set_accels_for_action("win.undo", &["<Control>z"]);
+        app.set_accels_for_action("win.redo", &["<Control><Shift>z", "<Control>y"]);
         app.set_accels_for_action("win.new-folder", &["<Control><Shift>n"]);
         app.set_accels_for_action("win.copy-path", &["<Control><Shift>c"]);
 
@@ -118,6 +120,7 @@ fn main() -> glib::ExitCode {
             &["<Control>Page_Up", "<Control><Shift>ISO_Left_Tab"],
         );
         app.set_accels_for_action("win.new-window", &["<Control>n"]);
+        app.set_accels_for_action("win.split-view", &["F3"]);
         for n in 1..=9 {
             app.set_accels_for_action(&format!("win.goto-tab({n})"), &[&format!("<Alt>{n}")]);
         }

@@ -96,6 +96,8 @@ impl Default for Control {
 pub struct Report {
     /// Final names created in the destination, in order.
     pub created: Vec<OsString>,
+    /// (source URI, final URI) of every item placed, for undo.
+    pub done: Vec<(String, String)>,
     pub errors: Vec<String>,
     pub cancelled: bool,
 }
@@ -377,6 +379,13 @@ fn place(mode: Mode, item: &Item, ctl: &Control) -> Result<bool, String> {
         gio::Cancellable::NONE,
         None,
     ) {
+        if e.matches(gio::IOErrorEnum::Exists) {
+            return rollback(format!(
+                "“{}” already exists in “{}”; nothing was overwritten",
+                display(&dest),
+                display(&dest_dir)
+            ));
+        }
         return rollback(err_text("Naming", &dest, &e));
     }
 
@@ -414,7 +423,13 @@ pub fn run(mode: Mode, items: &[Item], ctl: &Control) -> Report {
         }
         ctl.update(|p| p.current = item.dest_name.to_string_lossy().into_owned());
         match place(mode, item, ctl) {
-            Ok(true) => report.created.push(item.dest_name.clone()),
+            Ok(true) => {
+                report.created.push(item.dest_name.clone());
+                let dest = gio::File::for_uri(&item.dest_dir_uri).child(&item.dest_name);
+                report
+                    .done
+                    .push((item.src_uri.clone(), dest.uri().to_string()));
+            }
             Ok(false) => {}
             Err(_) if ctl.cancel.is_cancelled() => {
                 report.cancelled = true;

@@ -11,7 +11,7 @@
 //!   free name. Cancel or failure removes the temporary output.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -102,7 +102,13 @@ pub fn is_archive(content_type: &str) -> bool {
 /// "photos.tar.gz" -> "photos", "a.zip" -> "a", "noext" -> "noext".
 pub fn archive_stem(name: &str) -> &str {
     const DOUBLE: [&str; 7] = [
-        ".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tar.lz4", ".tar.lzma", ".tar.z",
+        ".tar.gz",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.bz2",
+        ".tar.lz4",
+        ".tar.lzma",
+        ".tar.z",
     ];
     let lower = name.to_ascii_lowercase();
     for ext in DOUBLE {
@@ -133,7 +139,12 @@ fn temp_path(dir: &Path, name: &str) -> PathBuf {
 
 /// Moves `from` to a free name based on `want` in `dir`, never
 /// overwriting. Returns the name used.
-fn move_to_free_name(from: &Path, dir: &Path, want: &OsStr, is_dir: bool) -> Result<OsString, String> {
+fn move_to_free_name(
+    from: &Path,
+    dir: &Path,
+    want: &OsStr,
+    is_dir: bool,
+) -> Result<OsString, String> {
     for _ in 0..20 {
         let name = unique_name(want, is_dir, |n| exists(dir, n));
         let result = gio::File::for_path(from).move_(
@@ -159,22 +170,36 @@ fn remove_temp(path: &Path) {
     }
 }
 
+/// What bsdtar prints (without a newline) before reading a passphrase.
+const PROMPT: &str = "Enter passphrase:";
+
 /// Runs bsdtar until it ends or `ctl` is cancelled. `on_line` sees each
 /// stderr line; `watch` (if any) is a file whose read position is reported
-/// as progress. Returns Ok(()) on success, Err(None) if cancelled,
-/// Err(Some(message)) on failure.
+/// as progress; `input` (if any) is written to its stdin. Returns Ok(()) on
+/// success, Err(None) if cancelled, Err(Some(message)) on failure.
 fn run(
     mut cmd: Command,
     ctl: &Control,
     watch: Option<&Path>,
+    input: Option<&str>,
     mut on_line: impl FnMut(&str),
 ) -> Result<(), Option<String>> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
     let mut child: Child = cmd
         .spawn()
         .map_err(|e| Some(format!("Cannot run bsdtar: {e}")))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        // Small enough for the pipe buffer; dropping closes it (EOF).
+        if let Err(e) = stdin.write_all(text.as_bytes()) {
+            tracing::warn!(%e, "could not pass input to bsdtar");
+        }
+    }
     let (tx, rx) = mpsc::channel::<String>();
     if let Some(stderr) = child.stderr.take() {
         std::thread::spawn(move || {
@@ -188,6 +213,7 @@ fn run(
     let mut errors: Vec<String> = Vec::new();
     loop {
         while let Ok(line) = rx.try_recv() {
+            let line = line.replace(PROMPT, "");
             on_line(&line);
             if !line.starts_with("a ") && !line.starts_with("x ") {
                 errors.push(line);
@@ -200,9 +226,10 @@ fn run(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Drain what is left.
-                std::thread::sleep(Duration::from_millis(20));
-                while let Ok(line) = rx.try_recv() {
+                // Read what is left, until the reader sees the pipe close
+                // (a fixed short wait lost the last lines under load).
+                while let Ok(line) = rx.recv_timeout(Duration::from_secs(2)) {
+                    let line = line.replace(PROMPT, "");
                     if !line.starts_with("a ") && !line.starts_with("x ") {
                         errors.push(line);
                     }
@@ -214,7 +241,12 @@ fn run(
                 let msg = if errors.is_empty() {
                     format!("bsdtar failed ({status})")
                 } else {
-                    errors.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
+                    errors
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 };
                 return Err(Some(msg));
             }
@@ -266,10 +298,14 @@ pub fn compress(
         p.current = final_name.clone();
     });
     let mut cmd = Command::new("bsdtar");
-    cmd.arg("-c").arg("-v").args(format.args()).arg("-f").arg(&temp);
+    cmd.arg("-c")
+        .arg("-v")
+        .args(format.args())
+        .arg("-f")
+        .arg(&temp);
     cmd.arg("-C").arg(dir).arg("--");
     cmd.args(names);
-    let result = run(cmd, ctl, None, |line| {
+    let result = run(cmd, ctl, None, None, |line| {
         if line.starts_with("a ") {
             ctl.update(|p| p.done_entries += 1);
         }
@@ -286,11 +322,38 @@ pub fn compress(
     }
 }
 
-/// Extracts `archive` next to it. Returns the name created.
-pub fn extract(archive: &Path, ctl: &Control) -> Result<OsString, Option<String>> {
+/// Why an extraction did not finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractError {
+    Cancelled,
+    /// The archive is encrypted: no password was given (`wrong` false) or
+    /// the one given did not work (`wrong` true).
+    Password {
+        wrong: bool,
+    },
+    Failed(String),
+}
+
+/// True if a bsdtar error is about a missing or wrong passphrase.
+fn is_password_error(message: &str) -> bool {
+    message.contains("passphrase")
+}
+
+/// Extracts `archive` next to it, with `password` for an encrypted
+/// archive. Returns the name created.
+///
+/// bsdtar reads the passphrase from its terminal, or from stdin when it has
+/// none, so it runs in a new session (no controlling terminal) and gets the
+/// password on stdin: never on the command line, where other users could
+/// read it in /proc.
+pub fn extract(
+    archive: &Path,
+    password: Option<&str>,
+    ctl: &Control,
+) -> Result<OsString, ExtractError> {
     let dir = archive
         .parent()
-        .ok_or_else(|| Some("The archive has no folder".to_owned()))?;
+        .ok_or_else(|| ExtractError::Failed("The archive has no folder".to_owned()))?;
     let file_name = archive
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -303,28 +366,36 @@ pub fn extract(archive: &Path, ctl: &Control) -> Result<OsString, Option<String>
         p.current = file_name.clone();
     });
     let temp = temp_path(dir, &stem);
-    std::fs::create_dir(&temp).map_err(|e| Some(format!("Cannot create a folder here: {e}")))?;
-    let mut cmd = Command::new("bsdtar");
-    cmd.arg("-x").arg("-f").arg(archive).arg("-C").arg(&temp);
+    std::fs::create_dir(&temp)
+        .map_err(|e| ExtractError::Failed(format!("Cannot create a folder here: {e}")))?;
+    // `setsid` (util-linux) execs in place: the child is not a process
+    // group leader, so the pid stays bsdtar's and Cancel still kills it.
+    let mut cmd = Command::new("setsid");
+    cmd.arg("bsdtar")
+        .arg("-x")
+        .arg("-f")
+        .arg(archive)
+        .arg("-C")
+        .arg(&temp);
     // Never restore owners or odd permissions from the archive.
     cmd.arg("--no-same-owner").arg("--no-same-permissions");
-    if let Err(e) = run(cmd, ctl, Some(archive), |_| {}) {
+    let input = password.map(|p| format!("{p}\n"));
+    if let Err(e) = run(cmd, ctl, Some(archive), input.as_deref(), |_| {}) {
         remove_temp(&temp);
-        return Err(e.map(|m| {
-            if m.contains("assphrase") {
-                "The archive is encrypted (password-protected archives are not supported yet)"
-                    .to_owned()
-            } else {
-                m
-            }
-        }));
+        return Err(match e {
+            None => ExtractError::Cancelled,
+            Some(m) if is_password_error(&m) => ExtractError::Password {
+                wrong: password.is_some(),
+            },
+            Some(m) => ExtractError::Failed(m),
+        });
     }
     ctl.update(|p| p.done_bytes = size);
     let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(&temp) {
         Ok(rd) => rd.flatten().collect(),
         Err(e) => {
             remove_temp(&temp);
-            return Err(Some(e.to_string()));
+            return Err(ExtractError::Failed(e.to_string()));
         }
     };
     let result = if let [only] = entries.as_slice() {
@@ -341,7 +412,7 @@ pub fn extract(archive: &Path, ctl: &Control) -> Result<OsString, Option<String>
     };
     result.map_err(|e| {
         remove_temp(&temp);
-        Some(e)
+        ExtractError::Failed(e)
     })
 }
 

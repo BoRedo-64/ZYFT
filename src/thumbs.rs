@@ -223,6 +223,17 @@ fn cache_path(key: &Key) -> PathBuf {
         .join(format!("{md5}.png"))
 }
 
+/// A large (256 px) thumbnail for one file, from the cache or made now by
+/// the system thumbnailer. Blocking: call from a worker thread.
+pub fn large_blocking(uri: &str, path: &Path, mtime: u64, mime: &str) -> Option<gdk::Texture> {
+    let key = Key {
+        uri: uri.to_owned(),
+        mtime,
+        class: Class::Large,
+    };
+    load_or_make(&key, path, mime).ok()
+}
+
 fn load_or_make(key: &Key, path: &Path, mime: &str) -> Result<gdk::Texture, String> {
     let cached = cache_path(key);
     if let Ok(bytes) = std::fs::read(&cached) {

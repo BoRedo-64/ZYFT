@@ -222,7 +222,10 @@ async fn fill(
             }
         }
     } else if let Some(parent) = files[0].parent() {
-        if files.iter().all(|f| f.parent().is_some_and(|p| p.equal(&parent))) {
+        if files
+            .iter()
+            .all(|f| f.parent().is_some_and(|p| p.equal(&parent)))
+        {
             rows.add("Location", &parent.parse_name());
         }
     }
@@ -374,7 +377,11 @@ fn permissions(rows: &Rows, file: &gio::File, info: &gio::FileInfo) {
         let dropdown = gtk::DropDown::from_strings(&names);
         dropdown.set_halign(gtk::Align::Start);
         let custom = u32::try_from(levels.len()).unwrap_or(0);
-        dropdown.set_selected(current.and_then(|c| u32::try_from(c).ok()).unwrap_or(custom));
+        dropdown.set_selected(
+            current
+                .and_then(|c| u32::try_from(c).ok())
+                .unwrap_or(custom),
+        );
         dropdown.set_sensitive(mine);
         let (apply, mode) = (apply.clone(), mode.clone());
         dropdown.connect_selected_notify(move |d| {

@@ -482,16 +482,22 @@ mod archives {
             let made_path = src.join(&made);
             if format == Format::Zip {
                 assert_eq!(made, OsString::from("Archive (2).zip"));
-                assert_eq!(fs::read_to_string(src.join("Archive.zip")).unwrap(), "existing");
+                assert_eq!(
+                    fs::read_to_string(src.join("Archive.zip")).unwrap(),
+                    "existing"
+                );
             }
             // Extract elsewhere: two top items -> a folder named after it.
             let out = tmp.path().join(format!("out{}", format.ext()));
             fs::create_dir(&out).unwrap();
             let copy = out.join(&made);
             fs::copy(&made_path, &copy).unwrap();
-            let got = extract(&copy, &Control::new()).unwrap();
+            let got = extract(&copy, None, &Control::new()).unwrap();
             let root = out.join(&got);
-            assert_eq!(fs::read_to_string(root.join("folder/sub/a.txt")).unwrap(), "hello");
+            assert_eq!(
+                fs::read_to_string(root.join("folder/sub/a.txt")).unwrap(),
+                "hello"
+            );
             assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "bee");
             let link = fs::symlink_metadata(root.join("folder/link")).unwrap();
             assert!(link.file_type().is_symlink(), "{format:?}: link not kept");
@@ -508,11 +514,18 @@ mod archives {
         let d = tmp.path();
         fs::create_dir(d.join("photos")).unwrap();
         fs::write(d.join("photos/1.jpg"), "x").unwrap();
-        let made = compress(d, &[OsString::from("photos")], "photos", Format::TarGz, 0, &Control::new())
-            .unwrap();
+        let made = compress(
+            d,
+            &[OsString::from("photos")],
+            "photos",
+            Format::TarGz,
+            0,
+            &Control::new(),
+        )
+        .unwrap();
         assert_eq!(made, OsString::from("photos.tar.gz"));
         // "photos" still exists, so the extracted folder gets " (2)".
-        let got = extract(&d.join(&made), &Control::new()).unwrap();
+        let got = extract(&d.join(&made), None, &Control::new()).unwrap();
         assert_eq!(got, OsString::from("photos (2)"));
         assert_eq!(fs::read_to_string(d.join("photos (2)/1.jpg")).unwrap(), "x");
         assert_eq!(fs::read_to_string(d.join("photos/1.jpg")).unwrap(), "x");
@@ -539,7 +552,7 @@ mod archives {
             .status()
             .unwrap();
         assert!(status.success());
-        let _ = extract(&tar, &Control::new());
+        let _ = extract(&tar, None, &Control::new());
         assert!(!tmp.path().join("escaped").exists());
         assert!(!Path::new("/abs-escaped").exists());
         assert!(names(&d).iter().all(|n| !n.starts_with(".zyft-partial")));
@@ -552,7 +565,10 @@ mod archives {
         fs::write(d.join("f"), "x").unwrap();
         let ctl = Control::new();
         ctl.cancel.cancel();
-        assert_eq!(compress(d, &[OsString::from("f")], "f", Format::Zip, 0, &ctl), Err(None));
+        assert_eq!(
+            compress(d, &[OsString::from("f")], "f", Format::Zip, 0, &ctl),
+            Err(None)
+        );
         assert_eq!(names(d), ["f"]);
     }
 }
@@ -569,7 +585,9 @@ fn archive_cancel_mid_run_leaves_nothing() {
     for i in 0..60 {
         let mut buf = vec![0u8; 512 * 1024];
         for b in buf.iter_mut() {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             *b = (seed >> 33) as u8;
         }
         fs::write(d.join("data").join(format!("f{i}")), buf).unwrap();
@@ -588,4 +606,100 @@ fn archive_cancel_mid_run_leaves_nothing() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(left, vec![OsString::from("data")]);
+}
+
+/// Undo moves items back through `exec::run`: if the old name was taken
+/// meanwhile, the move must fail and keep both files.
+#[test]
+fn move_back_onto_a_taken_name_never_overwrites() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    fs::write(b.join("f.txt"), "moved").unwrap();
+    fs::write(a.join("f.txt"), "new one").unwrap();
+    for force_copy in [false, true] {
+        let mut ctl = Control::new();
+        ctl.force_copy_for_move = force_copy;
+        let report = exec::run(Mode::Move, &[item(&b.join("f.txt"), &a, "f.txt")], &ctl);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.done.is_empty());
+        assert_eq!(fs::read_to_string(a.join("f.txt")).unwrap(), "new one");
+        assert_eq!(fs::read_to_string(b.join("f.txt")).unwrap(), "moved");
+    }
+    // And when free, `done` maps source to destination.
+    fs::remove_file(a.join("f.txt")).unwrap();
+    let report = exec::run(
+        Mode::Move,
+        &[item(&b.join("f.txt"), &a, "f.txt")],
+        &Control::new(),
+    );
+    assert_eq!(
+        report.done,
+        vec![(uri(&b.join("f.txt")), uri(&a.join("f.txt")))]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted archives
+
+use zyft::ops::archive::{self as zarchive, ExtractError};
+
+/// Makes `dir/enc.zip` holding `secret.txt`, encrypted with "hunter2".
+fn encrypted_zip(dir: &Path) -> std::path::PathBuf {
+    fs::write(dir.join("secret.txt"), "classified").unwrap();
+    let zip = dir.join("enc.zip");
+    let status = std::process::Command::new("bsdtar")
+        .args([
+            "--format",
+            "zip",
+            "--options",
+            "zip:encryption=traditional",
+            "--passphrase",
+            "hunter2",
+        ])
+        .arg("-cf")
+        .arg(&zip)
+        .arg("-C")
+        .arg(dir)
+        .arg("secret.txt")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::remove_file(dir.join("secret.txt")).unwrap();
+    zip
+}
+
+fn only_entries(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn encrypted_archive_asks_for_password_and_leaves_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let zip = encrypted_zip(tmp.path());
+    let r = zarchive::extract(&zip, None, &Control::new());
+    assert_eq!(r, Err(ExtractError::Password { wrong: false }));
+    let r = zarchive::extract(&zip, Some("nope"), &Control::new());
+    assert_eq!(r, Err(ExtractError::Password { wrong: true }));
+    // No temporary or partial output left behind.
+    assert_eq!(only_entries(tmp.path()), vec!["enc.zip"]);
+}
+
+#[test]
+fn encrypted_archive_extracts_with_the_right_password() {
+    let tmp = TempDir::new().unwrap();
+    let zip = encrypted_zip(tmp.path());
+    let made = zarchive::extract(&zip, Some("hunter2"), &Control::new()).unwrap();
+    assert_eq!(made, OsString::from("secret.txt"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("secret.txt")).unwrap(),
+        "classified"
+    );
 }

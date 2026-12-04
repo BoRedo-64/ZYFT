@@ -249,3 +249,70 @@ pub fn show_errors(parent: &gtk::Window, title: &str, errors: &[String]) {
     close.grab_focus();
     text.select_region(0, 0);
 }
+
+/// Asks for the password of an encrypted archive. `wrong` says the last
+/// try failed. Returns None on Cancel.
+pub async fn ask_password(parent: &gtk::Window, file: &str, wrong: bool) -> Option<String> {
+    let dialog = dialog_window(parent, "Password Required");
+    let root = padded_box();
+    let heading = gtk::Label::new(Some(if wrong {
+        "Wrong Password"
+    } else {
+        "Password Required"
+    }));
+    heading.set_xalign(0.0);
+    heading.add_css_class("heading");
+    let body = if wrong {
+        format!("The password for “{file}” is not correct. Try again:")
+    } else {
+        format!("“{file}” is password-protected. Enter its password:")
+    };
+    let text = gtk::Label::new(Some(&body));
+    text.set_wrap(true);
+    text.set_xalign(0.0);
+    let entry = gtk::PasswordEntry::builder()
+        .show_peek_icon(true)
+        .hexpand(true)
+        .build();
+    root.append(&heading);
+    root.append(&text);
+    root.append(&entry);
+
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label("Extract");
+    ok.add_css_class("suggested-action");
+    ok.set_sensitive(false);
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    root.append(&buttons);
+    dialog.set_child(Some(&root));
+
+    let (tx, rx) = oneshot::<String>();
+    let tx = Rc::new(RefCell::new(Some(tx)));
+    let o = ok.clone();
+    entry.connect_changed(move |e| o.set_sensitive(!e.text().is_empty()));
+    let (t, d, e) = (tx.clone(), dialog.clone(), entry.clone());
+    ok.connect_clicked(move |_| {
+        if let Some(tx) = t.borrow_mut().take() {
+            tx.send(e.text().to_string());
+        }
+        d.close();
+    });
+    let o = ok.clone();
+    entry.connect_activate(move |_| {
+        if o.is_sensitive() {
+            o.emit_clicked();
+        }
+    });
+    let d = dialog.clone();
+    cancel.connect_clicked(move |_| d.close());
+    dialog.connect_close_request(move |_| {
+        tx.borrow_mut().take();
+        glib::Propagation::Proceed
+    });
+    dialog.present();
+    entry.grab_focus();
+    rx.await
+}

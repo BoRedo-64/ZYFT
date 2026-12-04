@@ -129,7 +129,10 @@ async fn same_filesystem(a: &gio::File, b: &gio::File) -> bool {
     };
     match (fs(a).await, fs(b).await) {
         (Ok(x), Ok(y)) => {
-            let (x, y) = (x.attribute_string("id::filesystem"), y.attribute_string("id::filesystem"));
+            let (x, y) = (
+                x.attribute_string("id::filesystem"),
+                y.attribute_string("id::filesystem"),
+            );
             x.is_some() && x == y
         }
         _ => false, // unknown: copy, which never loses the source

@@ -22,8 +22,10 @@ mod batch_rename;
 mod dnd;
 mod fileops;
 mod network;
+mod preview;
 mod search;
 mod tabs;
+mod undo;
 
 #[derive(Clone, Copy, Debug)]
 pub enum StartKind {
@@ -74,11 +76,22 @@ pub struct ZyftWindow {
     shell: Weak<tabs::Shell>,
     /// This tab's header bar contents (shown while the tab is current).
     header_box: gtk::Box,
-    /// This tab's page in the window's notebook.
+    /// This pane: search bar, sidebar, file view and status bar.
     root: gtk::Box,
+    /// This tab's page in the window's notebook: holds `root`, or a split
+    /// (`root` and a second pane side by side).
+    page: gtk::Box,
+    /// The second pane of this tab, while split (F3).
+    split: RefCell<Option<tabs::Split>>,
+    /// For a second pane: the tab's first pane, which owns it.
+    primary: RefCell<Weak<ZyftWindow>>,
     tab_label: gtk::Label,
     /// Every `win.*` action of this tab, added to the window while current.
     actions: RefCell<Vec<gio::SimpleAction>>,
+    /// Listens to the app-wide undo history.
+    undo_handler: Cell<Option<glib::SignalHandlerId>>,
+    /// Quick preview window (Space), when open.
+    preview: RefCell<Option<preview::Preview>>,
     home: PathBuf,
     location: RefCell<gio::File>,
     path_stack: gtk::Stack,
@@ -131,9 +144,8 @@ impl ZyftWindow {
     /// A new tab in `shell` at `location`. Listing starts with
     /// `start_listing` (after the window's first frame).
     fn new_tab(shell: &Rc<tabs::Shell>, location: gio::File) -> Rc<Self> {
-        let this = Rc::new_cyclic(|weak: &Weak<ZyftWindow>| {
-            Self::build(shell, location.clone(), weak)
-        });
+        let this =
+            Rc::new_cyclic(|weak: &Weak<ZyftWindow>| Self::build(shell, location.clone(), weak));
         this.install_actions();
         this.navigate_to(location);
         this
@@ -209,7 +221,7 @@ impl ZyftWindow {
     fn add_action(&self, action: &gio::SimpleAction) {
         self.actions.borrow_mut().push(action.clone());
         if self.is_current() {
-            self.add_action(action);
+            self.window.add_action(action);
         }
     }
 
@@ -222,6 +234,12 @@ impl ZyftWindow {
             ctl.cancel.cancel();
         }
         self.close_search();
+        if let Some(p) = self.preview.take() {
+            p.close();
+        }
+        if let Some(id) = self.undo_handler.take() {
+            crate::undo::disconnect(id);
+        }
         if let (Some(id), Some(app)) = (self.show_hidden_handler.take(), self.window.application())
         {
             if let Some(action) = app.lookup_action("show-hidden") {
@@ -329,6 +347,8 @@ impl ZyftWindow {
         root.append(&status_bar);
         root.set_hexpand(true);
         root.set_vexpand(true);
+        let page = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        page.append(&root);
 
         let listing_since: Rc<Cell<Option<Instant>>> = Rc::default();
         Self::connect_model_status(&model, &list, &item_count, &notice, &listing_since);
@@ -360,8 +380,13 @@ impl ZyftWindow {
             shell: Rc::downgrade(shell),
             header_box,
             root,
+            page,
+            split: RefCell::default(),
+            primary: RefCell::default(),
             tab_label: gtk::Label::new(None),
             actions: RefCell::default(),
+            undo_handler: Cell::new(None),
+            preview: RefCell::default(),
             home: glib::home_dir(),
             location: RefCell::new(location),
             path_stack,
@@ -820,6 +845,8 @@ impl ZyftWindow {
         self.install_search();
         self.install_dnd();
         self.install_network();
+        self.install_undo();
+        self.install_preview();
 
         // Closing a right-click menu must leave focus in the view.
         for menu in [&self.context_menu, &self.folder_menu, &self.trash_menu] {
@@ -951,7 +978,9 @@ impl ZyftWindow {
         self.list.widget.add_controller(right_click);
 
         // Middle click on a folder: open it in a new tab, in the background.
-        let middle = gtk::GestureClick::builder().button(gdk::BUTTON_MIDDLE).build();
+        let middle = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_MIDDLE)
+            .build();
         let weak = Rc::downgrade(self);
         middle.connect_pressed(move |gesture, _, x, y| {
             let Some(this) = weak.upgrade() else { return };
@@ -1325,7 +1354,9 @@ impl ZyftWindow {
             .filter(|i| model::is_dir(i))
             .map(|i| model::file_of(i, &dir))
             .collect();
-        let Some(shell) = self.shell.upgrade() else { return };
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
         for (n, folder) in folders.into_iter().enumerate() {
             if tab {
                 shell.add_tab(folder, !background && n == 0);
@@ -1579,7 +1610,11 @@ impl ZyftWindow {
                 v
             }
             None if location.uri() == crate::sidebar::STARRED_URI => {
-                vec![("Starred".to_owned(), Some("starred-symbolic"), location.clone())]
+                vec![(
+                    "Starred".to_owned(),
+                    Some("starred-symbolic"),
+                    location.clone(),
+                )]
             }
             None if location.uri() == network::NETWORK_URI => vec![(
                 "Network".to_owned(),
@@ -1685,6 +1720,13 @@ fn view_controls() -> gtk::Box {
     }
 
     let menu = gio::Menu::new();
+    let edit = gio::Menu::new();
+    edit.append(Some("Undo"), Some("win.undo"));
+    edit.append(Some("Redo"), Some("win.redo"));
+    menu.append_section(None, &edit);
+    let panes = gio::Menu::new();
+    panes.append(Some("Split View"), Some("win.split-view"));
+    menu.append_section(None, &panes);
     let zoom = gio::Menu::new();
     zoom.append(Some("Zoom In"), Some("win.zoom-in"));
     zoom.append(Some("Zoom Out"), Some("win.zoom-out"));

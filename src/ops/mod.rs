@@ -6,6 +6,7 @@ pub mod batch;
 pub mod exec;
 pub mod props;
 pub mod trash;
+pub mod undo;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};

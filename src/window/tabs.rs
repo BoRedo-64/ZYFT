@@ -4,6 +4,11 @@
 //! Window actions (`win.copy`, `win.back`...) belong to the tab: every tab
 //! keeps its own `SimpleAction`s and the current tab's are the ones added to
 //! the window, so keyboard shortcuts and menus act on the tab in front.
+//!
+//! Split view (F3): a tab can show a second pane, another `ZyftWindow`
+//! owned by the tab's first pane (`split`), side by side without its own
+//! sidebar. The pane with keyboard focus is the "current" one: the header
+//! bar, title and actions follow it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -13,6 +18,12 @@ use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 
 use super::{on_first_frame, StartKind, ZyftWindow};
+
+/// The second pane of a split tab, and the `Paned` holding both panes.
+pub struct Split {
+    pane: Rc<ZyftWindow>,
+    paned: gtk::Paned,
+}
 
 pub struct Shell {
     pub app: gtk::Application,
@@ -56,7 +67,12 @@ impl Shell {
         let weak = Rc::downgrade(&shell);
         shell.notebook.connect_switch_page(move |_, page, _| {
             if let Some(shell) = weak.upgrade() {
-                let tab = shell.tabs.borrow().iter().find(|t| t.root == *page).cloned();
+                let tab = shell
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .find(|t| t.page == *page)
+                    .cloned();
                 if let Some(tab) = tab {
                     shell.activate(&tab);
                 }
@@ -68,6 +84,9 @@ impl Shell {
         let keep = shell.clone();
         window.connect_destroy(move |_| {
             for tab in keep.tabs.take() {
+                if let Some(split) = tab.split.take() {
+                    split.pane.teardown();
+                }
                 tab.teardown();
             }
         });
@@ -83,6 +102,9 @@ impl Shell {
                 shell.started.set(true);
                 for tab in shell.tabs.borrow().iter() {
                     tab.start_listing();
+                    if let Some(split) = tab.split.borrow().as_ref() {
+                        split.pane.start_listing();
+                    }
                 }
             }
         });
@@ -90,16 +112,16 @@ impl Shell {
 
     /// Adds a tab at `location`, after the current one.
     pub fn add_tab(self: &Rc<Self>, location: gio::File, switch_to: bool) -> Rc<ZyftWindow> {
-        let tab = ZyftWindow::new_tab(self, location);
+        let tab = self.new_pane(location);
         let label = tab_label(self, &tab);
         let position = self
             .current
             .borrow()
             .upgrade()
-            .and_then(|c| self.notebook.page_num(&c.root))
+            .and_then(|c| self.notebook.page_num(&primary_of(&c).page))
             .map(|p| p + 1);
-        let index = self.notebook.insert_page(&tab.root, Some(&label), position);
-        self.notebook.set_tab_reorderable(&tab.root, true);
+        let index = self.notebook.insert_page(&tab.page, Some(&label), position);
+        self.notebook.set_tab_reorderable(&tab.page, true);
         self.tabs.borrow_mut().push(tab.clone());
         self.notebook.set_show_tabs(self.tabs.borrow().len() > 1);
         if self.tabs.borrow().len() == 1 {
@@ -113,18 +135,122 @@ impl Shell {
         tab
     }
 
+    /// A pane (tab or second pane) at `location`; it makes itself current
+    /// when it gets keyboard focus.
+    fn new_pane(self: &Rc<Self>, location: gio::File) -> Rc<ZyftWindow> {
+        let pane = ZyftWindow::new_tab(self, location);
+        let focus = gtk::EventControllerFocus::new();
+        let (s, p) = (Rc::downgrade(self), Rc::downgrade(&pane));
+        focus.connect_enter(move |_| {
+            if let (Some(shell), Some(pane)) = (s.upgrade(), p.upgrade()) {
+                if !shell.is_current(&pane) {
+                    shell.make_current(&pane);
+                }
+            }
+        });
+        pane.root.add_controller(focus);
+        pane
+    }
+
+    /// Closes the tab `tab` is in (both panes if split).
     pub fn close_tab(self: &Rc<Self>, tab: &Rc<ZyftWindow>) {
+        let tab = primary_of(tab);
         if self.tabs.borrow().len() <= 1 {
             self.window.close();
             return;
         }
-        let Some(page) = self.notebook.page_num(&tab.root) else {
+        let Some(page) = self.notebook.page_num(&tab.page) else {
             return;
         };
-        self.tabs.borrow_mut().retain(|t| !Rc::ptr_eq(t, tab));
+        self.tabs.borrow_mut().retain(|t| !Rc::ptr_eq(t, &tab));
         self.notebook.remove_page(Some(page));
+        if let Some(split) = tab.split.take() {
+            split.pane.teardown();
+        }
         tab.teardown();
         self.notebook.set_show_tabs(self.tabs.borrow().len() > 1);
+    }
+
+    /// F3: splits the current tab into two panes, or joins them again,
+    /// keeping the folder of the pane that had focus.
+    fn toggle_split(self: &Rc<Self>) {
+        let Some(current) = self.current() else {
+            return;
+        };
+        let tab = primary_of(&current);
+        let existing = tab.split.take();
+        match existing {
+            None => {
+                let pane = self.new_pane(current.location.borrow().clone());
+                *pane.primary.borrow_mut() = Rc::downgrade(&tab);
+                // One sidebar per tab is enough.
+                pane.sidebar.widget().set_visible(false);
+                // Its root goes into the split, not into a page of its own.
+                pane.page.remove(&pane.root);
+                let width = tab.page.width();
+                tab.page.remove(&tab.root);
+                let paned = gtk::Paned::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .start_child(&tab.root)
+                    .end_child(&pane.root)
+                    .shrink_start_child(false)
+                    .shrink_end_child(false)
+                    .wide_handle(true)
+                    .hexpand(true)
+                    .build();
+                if width > 0 {
+                    // The first pane also holds the sidebar: give it more.
+                    paned.set_position(width * 55 / 100);
+                }
+                tab.page.append(&paned);
+                tab.split.replace(Some(Split {
+                    pane: pane.clone(),
+                    paned,
+                }));
+                if self.started.get() {
+                    pane.start_listing();
+                }
+                self.activate(&pane);
+            }
+            Some(split) => {
+                let keep =
+                    Rc::ptr_eq(&current, &split.pane).then(|| split.pane.location.borrow().clone());
+                split.paned.set_start_child(None::<&gtk::Widget>);
+                split.paned.set_end_child(None::<&gtk::Widget>);
+                tab.page.remove(&split.paned);
+                tab.page.append(&tab.root);
+                split.pane.teardown();
+                if let Some(location) = keep {
+                    if !location.equal(&*tab.location.borrow()) {
+                        tab.navigate_to(location);
+                    }
+                }
+                self.activate(&tab);
+            }
+        }
+        self.sync_split_state();
+    }
+
+    /// The Split View menu check follows the current tab; the pane without
+    /// focus is dimmed a little.
+    fn sync_split_state(&self) {
+        let Some(current) = self.current() else {
+            return;
+        };
+        let tab = primary_of(&current);
+        let split = tab.split.borrow();
+        if let Some(action) = self.window.lookup_action("split-view") {
+            action.change_state(&split.is_some().to_variant());
+        }
+        for pane in [Some(&tab), split.as_ref().map(|s| &s.pane)]
+            .into_iter()
+            .flatten()
+        {
+            let dim = split.is_some() && !Rc::ptr_eq(pane, &current);
+            pane.list.widget.set_opacity(if dim { 0.7 } else { 1.0 });
+            // "Copy/Move to Other Pane" come and go with the split.
+            pane.update_item_actions();
+        }
     }
 
     pub fn is_current(&self, tab: &ZyftWindow) -> bool {
@@ -138,22 +264,30 @@ impl Shell {
         self.current.borrow().upgrade()
     }
 
-    /// Makes `tab` the one the window's actions, header and title belong to.
+    /// Makes `tab` current and gives its file view keyboard focus.
     fn activate(&self, tab: &Rc<ZyftWindow>) {
+        self.make_current(tab);
+        tab.focus_list();
+    }
+
+    /// Makes `tab` (or pane) the one the window's actions, header and
+    /// title belong to.
+    fn make_current(&self, tab: &Rc<ZyftWindow>) {
         self.current.replace(Rc::downgrade(tab));
         for action in tab.actions.borrow().iter() {
             self.window.add_action(action);
         }
         self.header.set_title_widget(Some(&tab.header_box));
         self.update_title(tab);
-        tab.focus_list();
+        self.sync_split_state();
     }
 
     /// Window title and tab label follow the tab's folder.
     pub fn update_title(&self, tab: &ZyftWindow) {
         let title = tab.title();
         tab.tab_label.set_text(&title);
-        tab.tab_label.set_tooltip_text(Some(&tab.location.borrow().parse_name()));
+        tab.tab_label
+            .set_tooltip_text(Some(&tab.location.borrow().parse_name()));
         if self.is_current(tab) {
             self.window.set_title(Some(&format!("{title} — ZYFT")));
         }
@@ -205,6 +339,15 @@ impl Shell {
             }
         });
         self.window.add_action(&goto);
+
+        let split = gio::SimpleAction::new_stateful("split-view", None, &false.to_variant());
+        let weak = Rc::downgrade(self);
+        split.connect_activate(move |_, _| {
+            if let Some(shell) = weak.upgrade() {
+                shell.toggle_split();
+            }
+        });
+        self.window.add_action(&split);
     }
 
     fn cycle(&self, step: i32) {
@@ -217,6 +360,24 @@ impl Shell {
         self.notebook
             .set_current_page(Some(u32::try_from(next).unwrap_or(0)));
     }
+}
+
+impl ZyftWindow {
+    /// The other pane of this pane's tab, while split.
+    pub(super) fn other_pane(&self) -> Option<Rc<ZyftWindow>> {
+        if let Some(primary) = self.primary.borrow().upgrade() {
+            return Some(primary);
+        }
+        self.split.borrow().as_ref().map(|s| s.pane.clone())
+    }
+}
+
+/// The tab's first pane: `pane` itself, or the pane that owns it.
+fn primary_of(pane: &Rc<ZyftWindow>) -> Rc<ZyftWindow> {
+    pane.primary
+        .borrow()
+        .upgrade()
+        .unwrap_or_else(|| pane.clone())
 }
 
 /// Tab label: folder name and a close button; middle click closes.

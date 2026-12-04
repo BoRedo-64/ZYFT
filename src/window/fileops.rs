@@ -6,7 +6,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,8 +18,8 @@ use zyft::ops::{self, Resolution, Source};
 
 use super::{title_for, ZyftWindow};
 use crate::clipboard;
-use crate::places;
 use crate::dialogs;
+use crate::places;
 use crate::view::list::ViewMode;
 use crate::view::model;
 
@@ -39,7 +38,8 @@ const ITEM_ACTIONS: &[&str] = &[
     "new-folder",
     "copy-path",
     "open-terminal",
-    "undo-trash",
+    "undo",
+    "redo",
     "show-menu",
     "clear-selection",
     "empty-trash",
@@ -52,6 +52,9 @@ const ITEM_ACTIONS: &[&str] = &[
     "properties",
     "compress",
     "extract-here",
+    "preview",
+    "copy-to-other-pane",
+    "move-to-other-pane",
 ];
 
 pub(super) struct OpsState {
@@ -63,7 +66,6 @@ pub(super) struct OpsState {
     find_label: gtk::Label,
     pub(super) running: RefCell<Option<Arc<Control>>>,
     /// Original paths of the last batch moved to the trash from this window.
-    last_trashed: RefCell<Vec<PathBuf>>,
     find_buffer: RefCell<String>,
     find_time: Cell<Option<Instant>>,
     actions: HashMap<&'static str, gio::SimpleAction>,
@@ -142,13 +144,27 @@ impl OpsState {
                 ("Paste", "win.paste"),
             ]),
         );
+        // Only while the tab is split (hidden while the actions are off).
+        let other_pane = gio::Menu::new();
+        for (label, action) in [
+            ("Copy to Other Pane", "win.copy-to-other-pane"),
+            ("Move to Other Pane", "win.move-to-other-pane"),
+        ] {
+            let item = gio::MenuItem::new(Some(label), Some(action));
+            item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+            other_pane.append_item(&item);
+        }
+        item_menu.append_section(None, &other_pane);
         item_menu.append_section(
             None,
             &section(&[("Rename…", "win.rename"), ("Move to Trash", "win.trash")]),
         );
         item_menu.append_section(
             None,
-            &section(&[("Compress…", "win.compress"), ("Extract Here", "win.extract-here")]),
+            &section(&[
+                ("Compress…", "win.compress"),
+                ("Extract Here", "win.extract-here"),
+            ]),
         );
         item_menu.append_section(
             None,
@@ -196,7 +212,6 @@ impl OpsState {
             cancel_button,
             find_label,
             running: RefCell::new(None),
-            last_trashed: RefCell::new(Vec::new()),
             find_buffer: RefCell::new(String::new()),
             find_time: Cell::new(None),
             actions,
@@ -223,7 +238,7 @@ pub(super) struct Selected {
 impl ZyftWindow {
     pub(super) fn install_file_actions(self: &Rc<Self>) {
         type Handler = fn(&Rc<ZyftWindow>);
-        let handlers: [(&str, Handler); 21] = [
+        let handlers: [(&str, Handler); 25] = [
             ("cut", |w| w.copy_selection(true)),
             ("copy", |w| w.copy_selection(false)),
             ("paste", Self::paste),
@@ -232,14 +247,17 @@ impl ZyftWindow {
             ("new-folder", Self::new_folder),
             ("copy-path", Self::copy_path),
             ("open-terminal", Self::open_terminal),
-            ("undo-trash", Self::undo_trash),
+            ("undo", Self::undo_last),
+            ("redo", Self::redo_last),
             ("show-menu", Self::show_menu_from_keyboard),
             ("clear-selection", |w| {
                 w.model.selection.unselect_all();
             }),
             ("empty-trash", Self::empty_trash),
             ("open-in-new-tab", |w| w.open_selected_folders(true, false)),
-            ("open-in-new-window", |w| w.open_selected_folders(false, false)),
+            ("open-in-new-window", |w| {
+                w.open_selected_folders(false, false)
+            }),
             ("star", |w| w.star_selected(true)),
             ("unstar", |w| w.star_selected(false)),
             ("bookmark", Self::toggle_bookmark),
@@ -247,6 +265,9 @@ impl ZyftWindow {
             ("properties", Self::show_properties),
             ("compress", Self::compress_selected),
             ("extract-here", Self::extract_selected),
+            ("preview", Self::toggle_preview),
+            ("copy-to-other-pane", |w| w.send_to_other_pane(false)),
+            ("move-to-other-pane", |w| w.send_to_other_pane(true)),
         ];
         for (name, handler) in handlers {
             let Some(action) = self.ops.action(name) else {
@@ -361,6 +382,9 @@ impl ZyftWindow {
             .set_enabled(infos.len() == 1 && !model::is_dir(&infos[0]));
         set("copy", any);
         set("cut", any && items_local);
+        let split = self.other_pane().is_some();
+        set("copy-to-other-pane", split && any && !busy);
+        set("move-to-other-pane", split && any && items_local && !busy);
         set(
             "rename",
             (infos.len() == 1 && items_local)
@@ -383,17 +407,12 @@ impl ZyftWindow {
             items_local && !busy && Self::selection_is_archives(&infos),
         );
         set("properties", !is_virtual_location(&location) || any);
-        set(
-            "bookmark-selected",
-            any && infos.iter().all(model::is_dir),
-        );
+        set("bookmark-selected", any && infos.iter().all(model::is_dir));
         set("paste", local && !busy);
         set("new-folder", local);
         set("open-terminal", local);
-        set(
-            "undo-trash",
-            !self.ops.last_trashed.borrow().is_empty() && !busy,
-        );
+        set("undo", crate::undo::can(true) && !busy);
+        set("redo", crate::undo::can(false) && !busy);
         set("empty-trash", !busy);
         let folders = !infos.is_empty() && infos.iter().all(model::is_dir);
         set("open-in-new-tab", folders);
@@ -401,6 +420,19 @@ impl ZyftWindow {
         self.ops
             .empty_trash_button
             .set_visible(is_trash_root(&location));
+    }
+
+    /// Copies or moves the selection into the other pane's folder.
+    fn send_to_other_pane(self: &Rc<Self>, cut: bool) {
+        let Some(other) = self.other_pane() else {
+            return;
+        };
+        let dest = other.location.borrow().clone();
+        if dest.equal(&*self.location.borrow()) {
+            self.show_info("Both panes show the same folder");
+            return;
+        }
+        self.drop_files(self.selected().files, dest, Some(cut));
     }
 
     pub(super) fn selected(&self) -> Selected {
@@ -675,6 +707,16 @@ impl ZyftWindow {
             match result {
                 Ok(new_file) => {
                     tracing::info!(from = ?old_name, to = %new_text, "renamed");
+                    // The item's own folder (search results live elsewhere).
+                    if let (Some(new_name), Some(parent)) = (new_file.basename(), file.parent()) {
+                        crate::undo::record(crate::undo::Op::Renamed {
+                            dir: parent.uri().to_string(),
+                            pairs: vec![(
+                                old_name.to_string_lossy().into_owned(),
+                                new_name.to_string_lossy().into_owned(),
+                            )],
+                        });
+                    }
                     if this.location.borrow().equal(&dir) {
                         this.model.remove_names(&HashSet::from([old_name]));
                         if let Some(name) = new_file.basename() {
@@ -710,6 +752,9 @@ impl ZyftWindow {
                 let Some(this) = weak.upgrade() else { return };
                 match result {
                     Ok(()) => {
+                        crate::undo::record(crate::undo::Op::NewFolder(
+                            dir.child(&name).uri().to_string(),
+                        ));
                         if this.location.borrow().equal(&dir) {
                             this.add_and_select(vec![name], true);
                         }
@@ -917,6 +962,11 @@ impl ZyftWindow {
         else {
             return;
         };
+        crate::undo::record(if cut {
+            crate::undo::Op::Moved(report.done.clone())
+        } else {
+            crate::undo::Op::Copied(report.done.clone())
+        });
         errors.extend(report.errors);
         if from_clipboard && cut && errors.is_empty() && !report.cancelled {
             clipboard::clear_after_cut(&self.window.clipboard());
@@ -1046,7 +1096,7 @@ impl ZyftWindow {
                 this.model.remove_results(&gone);
             }
             if count > 0 {
-                this.ops.last_trashed.replace(report.trashed);
+                crate::undo::record(crate::undo::Op::Trashed(report.trashed));
                 this.update_item_actions();
                 this.show_info(&format!(
                     "Moved {count} item{} to the trash (Ctrl+Z to undo)",
@@ -1064,55 +1114,6 @@ impl ZyftWindow {
             if this.location.borrow().equal(&dir) && this.monitor.borrow().is_none() {
                 this.refresh();
             }
-        });
-    }
-
-    fn undo_trash(self: &Rc<Self>) {
-        if self.ops.running.borrow().is_some() {
-            return;
-        }
-        let paths = self.ops.last_trashed.take();
-        if paths.is_empty() {
-            self.show_info("Nothing to undo");
-            return;
-        }
-        self.update_item_actions();
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let Some(this) = weak.upgrade() else { return };
-            let restore_paths = paths.clone();
-            let Some(report) = this
-                .run_operation("Restoring from the trash", move |_| {
-                    trash::restore(&restore_paths)
-                })
-                .await
-            else {
-                this.ops.last_trashed.replace(paths);
-                return;
-            };
-            let n = report.restored.len();
-            if n > 0 {
-                this.show_info(&format!(
-                    "Restored {n} item{}",
-                    if n == 1 { "" } else { "s" }
-                ));
-            }
-            if !report.errors.is_empty() {
-                dialogs::show_errors(
-                    this.window.upcast_ref(),
-                    "Some items could not be restored",
-                    &report.errors,
-                );
-            }
-            let dir = this.location.borrow().path();
-            let here: Vec<OsString> = report
-                .restored
-                .iter()
-                .filter(|p| p.parent() == dir.as_deref())
-                .filter_map(|p| p.file_name().map(OsStr::to_owned))
-                .collect();
-            this.add_and_select(here, false);
-            this.update_item_actions();
         });
     }
 
@@ -1212,7 +1213,7 @@ impl ZyftWindow {
                 return;
             };
             // Trashed items are gone for good: nothing left to undo.
-            this.ops.last_trashed.take();
+            crate::undo::forget_trashed();
             this.update_item_actions();
             if report.cancelled {
                 this.show_info(&format!(
@@ -1347,6 +1348,11 @@ impl ZyftWindow {
             if in_popover || state.intersects(mods) {
                 return glib::Propagation::Proceed;
             }
+            // Space: quick preview, unless it continues a type-to-find.
+            if key == gdk::Key::space && !this.finding() {
+                this.toggle_preview();
+                return glib::Propagation::Stop;
+            }
             if this.type_to_find(key) {
                 glib::Propagation::Stop
             } else {
@@ -1354,6 +1360,15 @@ impl ZyftWindow {
             }
         });
         self.list.widget.add_controller(keys);
+    }
+
+    /// True while a type-to-find search is being typed.
+    fn finding(&self) -> bool {
+        self.ops
+            .find_time
+            .get()
+            .is_some_and(|t| t.elapsed() < FIND_TIMEOUT)
+            && !self.ops.find_buffer.borrow().is_empty()
     }
 
     /// Handles one key for type-to-find. Returns true if it was used.
@@ -1491,4 +1506,3 @@ mod tests {
         assert!(!name_matches("Music", "doc"));
     }
 }
-

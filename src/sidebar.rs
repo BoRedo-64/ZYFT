@@ -27,7 +27,8 @@ pub struct Callbacks {
 #[derive(Clone)]
 enum Kind {
     Place,
-    Bookmark,
+    /// Position among the bookmarks.
+    Bookmark(usize),
     Mount(gio::Mount),
     Volume(gio::Volume),
 }
@@ -175,7 +176,11 @@ impl Inner {
                 let eject = gtk::Button::from_icon_name("media-eject-symbolic");
                 eject.add_css_class("flat");
                 eject.set_valign(gtk::Align::Center);
-                eject.set_tooltip_text(Some(if mount.can_eject() { "Eject" } else { "Unmount" }));
+                eject.set_tooltip_text(Some(if mount.can_eject() {
+                    "Eject"
+                } else {
+                    "Unmount"
+                }));
                 let (weak, mount) = (Rc::downgrade(self), mount.clone());
                 eject.connect_clicked(move |_| {
                     if let Some(inner) = weak.upgrade() {
@@ -200,8 +205,7 @@ impl Inner {
             );
             let weak = Rc::downgrade(self);
             target.connect_drop(move |target, value, _, _| {
-                let (Some(inner), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>())
-                else {
+                let (Some(inner), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
                     return false;
                 };
                 (inner.callbacks.drop)(list.files(), dest.clone(), target.current_event_state());
@@ -209,7 +213,96 @@ impl Inner {
             });
             row.add_controller(target);
         }
+        if let (Kind::Bookmark(index), Some(file)) = (&entry.kind, &entry.file) {
+            self.install_bookmark_reorder(&row, *index, file.uri().to_string());
+        }
         row
+    }
+
+    /// Bookmark rows can be dragged onto another bookmark to take its
+    /// place. The drag carries the bookmark's URI as a string; drops of
+    /// any other text are refused.
+    fn install_bookmark_reorder(self: &Rc<Self>, row: &gtk::ListBoxRow, index: usize, uri: String) {
+        let source = gtk::DragSource::new();
+        source.set_actions(gdk::DragAction::MOVE);
+        let value = uri.clone();
+        source.connect_prepare(move |_, _, _| {
+            Some(gdk::ContentProvider::for_value(&value.to_value()))
+        });
+        let r = row.clone();
+        source.connect_drag_begin(move |source, _| {
+            // Drag a picture of the row itself.
+            source.set_icon(Some(&gtk::WidgetPaintable::new(Some(&r))), 0, 0);
+        });
+        row.add_controller(source);
+
+        let target = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+        let weak = Rc::downgrade(self);
+        target.connect_drop(move |_, value, _, _| {
+            let (Some(inner), Ok(dragged)) = (weak.upgrade(), value.get::<String>()) else {
+                return false;
+            };
+            if dragged == uri || !places::is_bookmarked(&dragged) {
+                return false;
+            }
+            places::move_bookmark(&dragged, index, move |msg| (inner.callbacks.error)(msg));
+            true
+        });
+        row.add_controller(target);
+    }
+
+    /// Asks for a new name for a bookmark. Empty brings back the folder's
+    /// own name.
+    fn rename_bookmark(self: &Rc<Self>, entry: Entry) {
+        let (Some(file), Some(parent)) = (entry.file, self.window()) else {
+            return;
+        };
+        let uri = file.uri().to_string();
+        let dialog = crate::dialogs::dialog_window(&parent, "Rename Bookmark");
+        let root = crate::dialogs::padded_box();
+        let heading = gtk::Label::new(Some("Rename Bookmark"));
+        heading.set_xalign(0.0);
+        heading.add_css_class("heading");
+        let entry_widget = gtk::Entry::builder()
+            .text(&entry.label)
+            .hexpand(true)
+            .build();
+        let folder_name = file
+            .basename()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.parse_name().to_string());
+        entry_widget.set_placeholder_text(Some(&folder_name));
+        let hint = gtk::Label::new(Some("Leave empty to use the folder's name."));
+        hint.set_xalign(0.0);
+        hint.add_css_class("dim-label");
+        root.append(&heading);
+        root.append(&entry_widget);
+        root.append(&hint);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        let cancel = gtk::Button::with_label("Cancel");
+        let ok = gtk::Button::with_label("Rename");
+        ok.add_css_class("suggested-action");
+        buttons.append(&cancel);
+        buttons.append(&ok);
+        root.append(&buttons);
+        dialog.set_child(Some(&root));
+
+        let d = dialog.clone();
+        cancel.connect_clicked(move |_| d.close());
+        let (d, e, weak) = (dialog.clone(), entry_widget.clone(), Rc::downgrade(self));
+        ok.connect_clicked(move |_| {
+            d.close();
+            let weak = weak.clone();
+            places::rename_bookmark(&uri, &e.text(), move |msg| {
+                if let Some(inner) = weak.upgrade() {
+                    (inner.callbacks.error)(msg);
+                }
+            });
+        });
+        entry_widget.connect_activate(move |_| ok.emit_clicked());
+        dialog.present();
+        entry_widget.grab_focus();
     }
 
     fn sync_highlight(&self) {
@@ -238,7 +331,9 @@ impl Inner {
     }
 
     fn activate(self: &Rc<Self>, index: i32) {
-        let Some(entry) = self.entry(index) else { return };
+        let Some(entry) = self.entry(index) else {
+            return;
+        };
         match (&entry.kind, entry.file) {
             (Kind::Volume(volume), _) => self.mount_and_open(volume),
             (_, Some(file)) => (self.callbacks.navigate)(file),
@@ -301,7 +396,7 @@ impl Inner {
     fn install_menu(self: &Rc<Self>) {
         let group = gio::SimpleActionGroup::new();
         type EntryFn = fn(&Rc<Inner>, Entry);
-        let actions: [(&str, EntryFn); 4] = [
+        let actions: [(&str, EntryFn); 5] = [
             ("open-tab", |inner, e| {
                 if let Some(f) = e.file {
                     (inner.callbacks.open_in_new_tab)(f);
@@ -322,6 +417,7 @@ impl Inner {
                     });
                 }
             }),
+            ("rename-bookmark", |inner, e| inner.rename_bookmark(e)),
             ("eject", |inner, e| {
                 if let Kind::Mount(m) = e.kind {
                     inner.eject(&m);
@@ -333,7 +429,10 @@ impl Inner {
             let weak = Rc::downgrade(self);
             action.connect_activate(move |_, index| {
                 let Some(inner) = weak.upgrade() else { return };
-                if let Some(entry) = index.and_then(|i| i.get::<i32>()).and_then(|i| inner.entry(i)) {
+                if let Some(entry) = index
+                    .and_then(|i| i.get::<i32>())
+                    .and_then(|i| inner.entry(i))
+                {
                     handler(&inner, entry);
                 }
             });
@@ -347,7 +446,9 @@ impl Inner {
         let weak = Rc::downgrade(self);
         click.connect_pressed(move |gesture, _, x, y| {
             let Some(inner) = weak.upgrade() else { return };
-            let Some(row) = inner.list.row_at_y(y as i32) else { return };
+            let Some(row) = inner.list.row_at_y(y as i32) else {
+                return;
+            };
             gesture.set_state(gtk::EventSequenceState::Claimed);
             inner.show_menu(row.index(), x, y);
         });
@@ -356,7 +457,9 @@ impl Inner {
 
     /// Right-click menu for the row at `index`, pointing at (x, y).
     fn show_menu(self: &Rc<Self>, index: i32, x: f64, y: f64) {
-        let Some(entry) = self.entry(index) else { return };
+        let Some(entry) = self.entry(index) else {
+            return;
+        };
         let menu = gio::Menu::new();
         let item = |label: &str, action: &str| {
             let i = gio::MenuItem::new(Some(label), None);
@@ -371,8 +474,9 @@ impl Inner {
         menu.append_section(None, &open);
         let extra = gio::Menu::new();
         match &entry.kind {
-            Kind::Bookmark => {
-                extra.append_item(&item("Remove from Bookmarks", "sidebar.remove-bookmark"))
+            Kind::Bookmark(_) => {
+                extra.append_item(&item("Rename…", "sidebar.rename-bookmark"));
+                extra.append_item(&item("Remove from Bookmarks", "sidebar.remove-bookmark"));
             }
             Kind::Mount(m) if m.can_eject() || m.can_unmount() => {
                 let label = if m.can_eject() { "Eject" } else { "Unmount" };
@@ -396,13 +500,20 @@ impl Inner {
         popover.set_halign(gtk::Align::Start);
         // Parented to the row (not the list inside the scrolled window, where
         // GTK sized the menu too short and made it scroll).
-        let Some(row) = self.list.row_at_index(index) else { return };
+        let Some(row) = self.list.row_at_index(index) else {
+            return;
+        };
         let at = self
             .list
             .compute_point(&row, &gtk::graphene::Point::new(x as f32, y as f32))
             .unwrap_or_else(|| gtk::graphene::Point::new(x as f32, y as f32));
         popover.set_parent(&row);
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(
+            at.x() as i32,
+            at.y() as i32,
+            1,
+            1,
+        )));
         popover.connect_closed(|p| {
             let p = p.clone();
             glib::idle_add_local_once(move || p.unparent());
@@ -475,8 +586,16 @@ fn entries() -> Vec<Entry> {
         section: 0,
     };
     let mut out = vec![
-        place("Recent", "document-open-recent-symbolic", gio::File::for_uri("recent:///")),
-        place("Starred", "starred-symbolic", gio::File::for_uri(STARRED_URI)),
+        place(
+            "Recent",
+            "document-open-recent-symbolic",
+            gio::File::for_uri("recent:///"),
+        ),
+        place(
+            "Starred",
+            "starred-symbolic",
+            gio::File::for_uri(STARRED_URI),
+        ),
         place("Home", "user-home-symbolic", gio::File::for_path(&home)),
         place(
             "Documents",
@@ -503,9 +622,13 @@ fn entries() -> Vec<Entry> {
             "folder-videos-symbolic",
             gio::File::for_path(xdg(glib::UserDirectory::Videos, "Videos")),
         ),
-        place("Trash", "user-trash-symbolic", gio::File::for_uri("trash:///")),
+        place(
+            "Trash",
+            "user-trash-symbolic",
+            gio::File::for_uri("trash:///"),
+        ),
     ];
-    for b in places::bookmarks() {
+    for (i, b) in places::bookmarks().into_iter().enumerate() {
         let file = gio::File::for_uri(&b.uri);
         let label = b.label.clone().unwrap_or_else(|| {
             file.basename()
@@ -521,7 +644,7 @@ fn entries() -> Vec<Entry> {
             label,
             icon: themed(icon),
             file: Some(file),
-            kind: Kind::Bookmark,
+            kind: Kind::Bookmark(i),
             section: 1,
         });
     }

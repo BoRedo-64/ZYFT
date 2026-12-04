@@ -60,6 +60,7 @@ opens the window.
 | Alt+1 … Alt+9                   | Go to tab N                               |
 | Middle click on a folder        | Open it in a new tab                      |
 | Ctrl+N                          | New window                                |
+| F3                              | Split view: two panes side by side        |
 | Ctrl+D                          | Bookmark the folder (again: remove)       |
 | Ctrl+I / Alt+Return             | Properties (selection, else the folder)   |
 | F2 with several selected        | Batch rename (template or find/replace)   |
@@ -76,7 +77,9 @@ opens the window.
 | Ctrl+Shift+N                    | New folder                                |
 | Ctrl+C / Ctrl+X / Ctrl+V        | Copy / cut / paste files                  |
 | Delete                          | Move to the Trash                         |
-| Ctrl+Z                          | Restore the last batch moved to the Trash |
+| Ctrl+Z                          | Undo the last file operation              |
+| Ctrl+Shift+Z / Ctrl+Y           | Redo                                      |
+| Space                           | Quick preview of the selected item        |
 | Ctrl+Shift+C                    | Copy the path(s)                          |
 | Right click / Menu / Shift+F10  | Context menu                              |
 | Typing letters                  | Jump to the first name starting with them |
@@ -86,8 +89,9 @@ bookmarks (`~/.config/gtk-3.0/bookmarks`, shared with Nautilus and GTK file
 choosers), Computer and mounted drives (with an Eject button; unmounted
 volumes mount on click). Drop files on a place to move/copy them there (on
 Trash: move to the Trash); drop a folder on empty sidebar space to bookmark
-it. Right click a place for Open in New Tab / Window, Remove from Bookmarks,
-Eject. Star files from the context menu; starred files are listed in
+it. Drag a bookmark onto another one to move it to that place. Right click
+a place for Open in New Tab / Window, Rename… and Remove from Bookmarks (on
+bookmarks; an empty name brings back the folder's name), Eject. Star files from the context menu; starred files are listed in
 `~/.local/share/zyft/starred` and shown under Starred with a ★ in the list.
 
 Properties shows type, size (folders are counted live in the background,
@@ -105,7 +109,29 @@ Compress… (zip, tar.xz, tar.gz, tar.zst, 7z) and Extract Here use `bsdtar`
 extraction refuses `..` and absolute paths, never overwrites (a number is
 added), and puts a single top item next to the archive, or several items
 in a folder named after it. Both show progress with Cancel, and a cancelled
-or failed run leaves nothing behind.
+or failed run leaves nothing behind. For a password-protected archive
+(zip, including AES) ZYFT asks for the password, and asks again if it is
+wrong. The password goes to bsdtar on its standard input, never on the
+command line, where other users could read it.
+
+Undo and redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, also in the ☰ menu) cover
+rename (also batch rename), move, copy, drag and drop, new folder, trash,
+compress and extract. The history is shared by all windows, like in
+Nautilus. Undoing a copy, a new folder or an archive moves it to the Trash;
+nothing is deleted. Undo never overwrites: if the old name was taken
+meanwhile, it says "already exists; nothing was overwritten" and keeps both.
+
+Quick preview (Space): images full size, text files (first 512 KB), a
+folder's item count, and a large thumbnail for videos, PDFs and documents.
+In the preview, Left/Right (or Up/Down) move to the previous or next item,
+Return opens the file, Space or Escape closes.
+
+Split view (F3, or ☰ > Split View) shows a second pane next to the first,
+with its own folder, history, selection and status bar. The pane you click
+or type in is the active one: the path bar, title and shortcuts follow it,
+and the other pane is dimmed. Right click > Copy to Other Pane / Move to
+Other Pane, or drag between panes. F3 again joins them and keeps the folder
+of the active pane. Each tab can be split on its own.
 
 Network: Ctrl+L and type `sftp://user@host/path`, `smb://server/share`,
 `ftp://…`, `davs://…`, `nfs://…`; ZYFT mounts it (GTK asks for the password)
@@ -261,14 +287,18 @@ PSS from `/proc/<pid>/smaps_rollup`, CPU over 10 s of idling:
   outside ZYFT drops out of Starred (Nautilus uses Tracker for this).
 - Recent comes from GTK's recently-used list (`recent:///`); items open,
   copy and trash as the real files.
-- Password-protected archives cannot be extracted yet (an error says so).
+- Password-protected 7z and rar archives cannot be extracted: libarchive
+  does not decrypt them (the error says so). Encrypted zip works.
 - Archive progress: extraction follows how far bsdtar has read the
   archive; compression counts entries.
 - Sorting in the icon view uses the view menu (☰); column headers are in
   the list.
-- Ctrl+Z only restores the last batch moved to the Trash from that window,
-  and only while those items are still in the Trash. It never overwrites a
-  file that took the name meanwhile.
+- The undo history lives in memory: it is lost when the daemon exits.
+  Undoing a trash works only while the items are still in the Trash, and
+  undo is not possible where trashing is not (e.g. tmpfs `/tmp`): it then
+  reports the error and keeps the files.
+- Split view is two panes, not two independent sidebars: the sidebar
+  belongs to the left pane, and clicking a place opens it there.
 - One file operation at a time per window; paste always goes into the
   folder being shown (not into a selected folder).
 - Copy progress counts files and bytes; a move within one filesystem is a

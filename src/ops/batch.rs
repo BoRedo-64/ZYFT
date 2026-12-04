@@ -109,16 +109,16 @@ pub struct Step {
 /// target is a name still in use by the batch. Cycles go through a
 /// temporary name that `exists` does not know.
 pub fn order(renames: &[(String, String)], exists: impl Fn(&str) -> bool) -> Vec<Step> {
-    let mut pending: Vec<(String, String)> = renames
-        .iter()
-        .filter(|(f, t)| f != t)
-        .cloned()
-        .collect();
+    let mut pending: Vec<(String, String)> =
+        renames.iter().filter(|(f, t)| f != t).cloned().collect();
     let mut steps = Vec::new();
     let mut temp_n = 0usize;
     while !pending.is_empty() {
         let in_use: HashSet<&str> = pending.iter().map(|(f, _)| f.as_str()).collect();
-        if let Some(i) = pending.iter().position(|(_, t)| !in_use.contains(t.as_str())) {
+        if let Some(i) = pending
+            .iter()
+            .position(|(_, t)| !in_use.contains(t.as_str()))
+        {
             let (from, to) = pending.remove(i);
             steps.push(Step { from, to });
             continue;
@@ -165,7 +165,12 @@ mod tests {
         let t = Pattern::Template(format!("Trip {NUMBER_01} {ORIGINAL}"));
         assert_eq!(
             new_names(&it, &t),
-            ["Trip 01 IMG_1.jpg", "Trip 02 IMG_2.jpg", "Trip 03 notes", "Trip 04 a.tar.gz"]
+            [
+                "Trip 01 IMG_1.jpg",
+                "Trip 02 IMG_2.jpg",
+                "Trip 03 notes",
+                "Trip 04 a.tar.gz"
+            ]
         );
         let t = Pattern::Template(format!("{NUMBER_001}{NUMBER_1}"));
         assert_eq!(new_names(&it[..1], &t), ["0011.jpg"]);
@@ -186,7 +191,11 @@ mod tests {
     fn checks() {
         let it = items(&["a.txt", "b.txt", "c.txt"]);
         let exists = |n: &str| ["a.txt", "b.txt", "c.txt", "other.txt"].contains(&n);
-        let new = vec!["b.txt".to_owned(), "a.txt".to_owned(), "other.txt".to_owned()];
+        let new = vec![
+            "b.txt".to_owned(),
+            "a.txt".to_owned(),
+            "other.txt".to_owned(),
+        ];
         let p = check(&it, &new, exists);
         assert_eq!(p[0], None); // swap is fine
         assert_eq!(p[1], None);
@@ -226,7 +235,10 @@ mod tests {
         let steps = order(&renames, |n| n == ".zyft-rename-1");
         let mut names: HashSet<String> = ["a", "b", "c", ".zyft-rename-1"].map(String::from).into();
         apply(&mut names, &steps);
-        assert_eq!(names, ["a", "b", "c", ".zyft-rename-1"].map(String::from).into());
+        assert_eq!(
+            names,
+            ["a", "b", "c", ".zyft-rename-1"].map(String::from).into()
+        );
         assert!(steps.iter().any(|s| s.to == ".zyft-rename-2"));
         assert_eq!(steps.len(), 4);
     }

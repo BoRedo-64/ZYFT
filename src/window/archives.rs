@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use zyft::ops::archive::{self, Format};
+use zyft::ops::archive::{self, ExtractError, Format};
 use zyft::ops::{self, props};
 
 use super::ZyftWindow;
@@ -45,14 +45,25 @@ impl ZyftWindow {
         };
         let taken = self.model.names();
         let weak = Rc::downgrade(self);
-        ask_compress(self.window.upcast_ref(), &default, taken, move |name, format| {
-            if let Some(this) = weak.upgrade() {
-                this.run_compress(dir_path.clone(), names.clone(), name, format);
-            }
-        });
+        ask_compress(
+            self.window.upcast_ref(),
+            &default,
+            taken,
+            move |name, format| {
+                if let Some(this) = weak.upgrade() {
+                    this.run_compress(dir_path.clone(), names.clone(), name, format);
+                }
+            },
+        );
     }
 
-    fn run_compress(self: &Rc<Self>, dir: PathBuf, names: Vec<OsString>, name: String, format: Format) {
+    fn run_compress(
+        self: &Rc<Self>,
+        dir: PathBuf,
+        names: Vec<OsString>,
+        name: String,
+        format: Format,
+    ) {
         if self.ops.running.borrow().is_some() {
             self.show_info("Another operation is still running");
             return;
@@ -70,9 +81,10 @@ impl ZyftWindow {
                     let count = props::tree_size(&paths, &never, |_| {});
                     let entries = count.items + names.len() as u64;
                     archive::compress(&dir, &names, &name, format, entries, &ctl)
+                        .map(|made| vec![dir.join(made)])
                 })
                 .await;
-            this.finish_archive_op(&location, result.map(|r| r.map(|n| vec![n])), "compress");
+            this.finish_archive_op(&location, result, "compress");
         });
     }
 
@@ -94,45 +106,88 @@ impl ZyftWindow {
             return;
         };
         let location = self.location.borrow().clone();
-        let n = paths.len();
-        let label = format!("Extracting {n} archive{}", if n == 1 { "" } else { "s" });
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let Some(this) = weak.upgrade() else { return };
-            let result = this
-                .run_operation(&label, move |ctl| {
-                    let mut made = Vec::new();
-                    for p in &paths {
-                        match archive::extract(p, &ctl) {
-                            Ok(name) => made.push(name),
-                            Err(None) => return Err(None),
-                            Err(Some(e)) => {
-                                let file = p
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                return Err(Some(format!("“{file}”: {e}")));
+            let mut made: Vec<PathBuf> = Vec::new();
+            let mut failure: Option<Option<String>> = None;
+            'archives: for path in paths {
+                let file = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let label = format!("Extracting “{file}”");
+                let mut password: Option<String> = None;
+                loop {
+                    let Some(this) = weak.upgrade() else { return };
+                    // The password dialog leaves time to start something else.
+                    if this.ops.running.borrow().is_some() {
+                        failure = Some(Some("Another operation is still running".to_owned()));
+                        break 'archives;
+                    }
+                    let (p, pw) = (path.clone(), password.clone());
+                    let result = this
+                        .run_operation(&label, move |ctl| archive::extract(&p, pw.as_deref(), &ctl))
+                        .await;
+                    match result {
+                        None => return,
+                        Some(Ok(name)) => {
+                            made.push(path.parent().map(|d| d.join(&name)).unwrap_or_default());
+                            break;
+                        }
+                        Some(Err(ExtractError::Cancelled)) => {
+                            failure = Some(None);
+                            break 'archives;
+                        }
+                        Some(Err(ExtractError::Failed(e))) => {
+                            failure = Some(Some(format!("“{file}”: {e}")));
+                            break 'archives;
+                        }
+                        Some(Err(ExtractError::Password { wrong })) => {
+                            let parent = this.window.clone();
+                            drop(this);
+                            match dialogs::ask_password(parent.upcast_ref(), &file, wrong).await {
+                                Some(pw) => password = Some(pw),
+                                None => {
+                                    failure = Some(None);
+                                    break 'archives;
+                                }
                             }
                         }
                     }
-                    Ok(made)
-                })
-                .await;
-            this.finish_archive_op(&location, result, "extract");
+                }
+            }
+            let Some(this) = weak.upgrade() else { return };
+            if !made.is_empty() {
+                this.finish_archive_op(&location, Some(Ok(made)), "extract");
+            }
+            if let Some(f) = failure {
+                this.finish_archive_op(&location, Some(Err(f)), "extract");
+            }
         });
     }
 
     fn finish_archive_op(
         self: &Rc<Self>,
         location: &gio::File,
-        result: Option<Result<Vec<OsString>, Option<String>>>,
+        result: Option<Result<Vec<PathBuf>, Option<String>>>,
         what: &str,
     ) {
         match result {
             None => {}
             Some(Ok(made)) => {
+                crate::undo::record(crate::undo::Op::Made(
+                    made.iter()
+                        .map(|p| gio::File::for_path(p).uri().to_string())
+                        .collect(),
+                ));
+                let here = location.path();
+                let names: Vec<OsString> = made
+                    .iter()
+                    .filter(|p| p.parent() == here.as_deref())
+                    .filter_map(|p| p.file_name().map(|n| n.to_owned()))
+                    .collect();
                 if self.location.borrow().equal(location) && !self.model.is_searching() {
-                    self.add_and_select(made, false);
+                    self.add_and_select(names, false);
                 }
                 self.show_info(if what == "compress" {
                     "Archive created"

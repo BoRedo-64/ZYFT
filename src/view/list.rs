@@ -98,7 +98,13 @@ impl FileList {
 
         let name_col = gtk::ColumnViewColumn::builder()
             .title("Name")
-            .factory(&name_factory(&hub, &name_cells, &list_zoom, &thumbs, &drag_files))
+            .factory(&name_factory(
+                &hub,
+                &name_cells,
+                &list_zoom,
+                &thumbs,
+                &drag_files,
+            ))
             .sorter(&model::name_sorter())
             .expand(true)
             .resizable(true)
@@ -160,7 +166,13 @@ impl FileList {
             .build();
 
         let grid_view = gtk::GridView::builder()
-            .factory(&grid_factory(&hub, &name_cells, &grid_zoom, &thumbs, &drag_files))
+            .factory(&grid_factory(
+                &hub,
+                &name_cells,
+                &grid_zoom,
+                &thumbs,
+                &drag_files,
+            ))
             .max_columns(64)
             .enable_rubberband(true)
             .build();
@@ -227,7 +239,8 @@ impl FileList {
         press.connect_pressed(move |gesture, _, x, y| {
             ensure_rubberband_css();
             let state = gesture.current_event_state();
-            let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+            let modifiers =
+                gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
             if !state.intersects(modifiers) && on_empty_space(&stack, x, y) {
                 if let Some(model) = sel.borrow().as_ref() {
                     model.unselect_all();
@@ -645,8 +658,8 @@ fn name_factory(
                 label.set_text(&info.display_name());
             }
             if let Some(star) = row.last_child().and_downcast::<gtk::Image>() {
-                let starred = model::item_file(info)
-                    .is_some_and(|f| crate::places::is_starred(&f.uri()));
+                let starred =
+                    model::item_file(info).is_some_and(|f| crate::places::is_starred(&f.uri()));
                 star.set_visible(starred);
             }
         },
