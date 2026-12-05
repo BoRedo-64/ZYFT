@@ -87,6 +87,8 @@ fn main() -> glib::ExitCode {
         config::set_view_prefs(config.view_prefs());
         config::set_columns(config.columns.clone().unwrap_or_default());
         theme::install(config.look);
+        // The logo (installed by `make install` into the hicolor theme).
+        gtk::Window::set_default_icon_name(APP_ID);
         START_DIR.with(|d| d.replace(config.start_dir));
         app.set_accels_for_action("win.toggle-hidden", &["<Control>h"]);
 

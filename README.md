@@ -1,3 +1,5 @@
+<p align="center"><img src="data/icons/hicolor/256x256/apps/dev.zyft.Zyft.png" width="128" alt="ZYFT logo"></p>
+
 # ZYFT
 
 A fast, lightweight GTK4 file manager for Omarchy (Arch Linux + Hyprland).
