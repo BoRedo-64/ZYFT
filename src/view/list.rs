@@ -863,14 +863,31 @@ fn add_drag_source(widget: &gtk::Widget, item: glib::WeakRef<gtk::ListItem>, dra
 
 /// Shows the thumbnail if there is one, else the file type icon.
 fn set_icon(icon: &gtk::Image, info: &gio::FileInfo, thumb: Option<gtk::gdk::Texture>) {
-    match thumb {
-        Some(texture) => icon.set_paintable(Some(&texture)),
-        None => icon.set_from_gicon(
-            &info
-                .icon()
-                .unwrap_or_else(|| gio::ThemedIcon::new("text-x-generic").upcast()),
-        ),
+    if let Some(texture) = thumb {
+        icon.set_css_classes(&[]);
+        icon.set_paintable(Some(&texture));
+        return;
     }
+    // Omarchy look: a line icon in the palette color of the item's kind.
+    if crate::theme::line_icons() {
+        let symbolic = info
+            .attribute_object("standard::symbolic-icon")
+            .and_downcast::<gio::Icon>();
+        let kind = crate::theme::Kind::of_info(info);
+        icon.set_css_classes(&[kind.css_class()]);
+        match (kind.icon_name(), symbolic) {
+            // Folders keep their own line icon (Documents, Music, ...).
+            (None, Some(symbolic)) => icon.set_from_gicon(&symbolic),
+            (name, _) => icon.set_icon_name(Some(name.unwrap_or("folder-symbolic"))),
+        }
+        return;
+    }
+    icon.set_css_classes(&[]);
+    icon.set_from_gicon(
+        &info
+            .icon()
+            .unwrap_or_else(|| gio::ThemedIcon::new("text-x-generic").upcast()),
+    );
 }
 
 /// Resizes an existing name cell (list) or icon cell (grid) to the zoom level.
@@ -1037,6 +1054,7 @@ fn label_factory(
                 .build();
             label.add_css_class("dim-label");
             label.add_css_class("numeric");
+            label.add_css_class("zyft-meta");
             item.set_child(Some(&label));
         },
         move |item, info| {

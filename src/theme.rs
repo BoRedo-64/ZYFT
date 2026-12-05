@@ -1,0 +1,754 @@
+//! "Prism", ZYFT's look on Omarchy: the colors come from the current
+//! Omarchy theme (`~/.local/state/omarchy/current/theme/colors.toml`) and
+//! follow theme changes live, without a restart.
+//!
+//! - Glass: the main window is see-through (Hyprland blurs the wallpaper
+//!   behind it), with a faint glow of the theme's accent in the corner.
+//! - The palette becomes a map of the folder: line icons colored by kind
+//!   (folders in the accent, images magenta, video red, audio green,
+//!   archives orange, code cyan, documents yellow, programs bright green).
+//! - Pills: the selection, the active place and the current path segment
+//!   are soft accent pills; everything else stays out of the way.
+//!
+//! `theme = "system"` in the config turns all of it off (plain GTK theme);
+//! `glass = false` keeps the window opaque; `icons = "color"` keeps the
+//! icon theme's full-color icons.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
+
+/// Kind of item, for its icon color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Folder,
+    Image,
+    Video,
+    Audio,
+    Archive,
+    Code,
+    Document,
+    Program,
+    Other,
+}
+
+impl Kind {
+    /// All kinds, in the order the composition bar shows them.
+    pub const ALL: [Kind; 9] = [
+        Kind::Folder,
+        Kind::Document,
+        Kind::Code,
+        Kind::Image,
+        Kind::Video,
+        Kind::Audio,
+        Kind::Archive,
+        Kind::Program,
+        Kind::Other,
+    ];
+
+    /// The kind of a listed item.
+    pub fn of_info(info: &gio::FileInfo) -> Kind {
+        let ct = info
+            .attribute_string("standard::fast-content-type")
+            .unwrap_or_default();
+        Kind::of(&ct, info.file_type() == gio::FileType::Directory)
+    }
+
+    /// Plural name, for counts.
+    pub fn plural(self, n: usize) -> &'static str {
+        let one = n == 1;
+        match self {
+            Kind::Folder => {
+                if one {
+                    "folder"
+                } else {
+                    "folders"
+                }
+            }
+            Kind::Image => {
+                if one {
+                    "image"
+                } else {
+                    "images"
+                }
+            }
+            Kind::Video => {
+                if one {
+                    "video"
+                } else {
+                    "videos"
+                }
+            }
+            Kind::Audio => {
+                if one {
+                    "audio file"
+                } else {
+                    "audio files"
+                }
+            }
+            Kind::Archive => {
+                if one {
+                    "archive"
+                } else {
+                    "archives"
+                }
+            }
+            Kind::Code => {
+                if one {
+                    "code file"
+                } else {
+                    "code files"
+                }
+            }
+            Kind::Document => {
+                if one {
+                    "document"
+                } else {
+                    "documents"
+                }
+            }
+            Kind::Program => {
+                if one {
+                    "program"
+                } else {
+                    "programs"
+                }
+            }
+            Kind::Other => {
+                if one {
+                    "other file"
+                } else {
+                    "other files"
+                }
+            }
+        }
+    }
+
+    pub fn of(content_type: &str, is_dir: bool) -> Kind {
+        if is_dir {
+            return Kind::Folder;
+        }
+        let ct = content_type;
+        let (top, sub) = ct.split_once('/').unwrap_or((ct, ""));
+        match top {
+            "inode" if sub == "directory" => return Kind::Folder,
+            "image" => return Kind::Image,
+            "video" => return Kind::Video,
+            "audio" => return Kind::Audio,
+            _ => {}
+        }
+        const ARCHIVES: &[&str] = &[
+            "application/zip",
+            "application/gzip",
+            "application/zstd",
+            "application/x-tar",
+            "application/x-xz",
+            "application/x-bzip",
+            "application/x-bzip2",
+            "application/x-7z-compressed",
+            "application/vnd.rar",
+            "application/x-rar",
+            "application/x-rar-compressed",
+            "application/x-cd-image",
+            "application/x-iso9660-image",
+            "application/vnd.debian.binary-package",
+            "application/x-rpm",
+            "application/java-archive",
+        ];
+        if ARCHIVES.contains(&ct) || sub.contains("compressed") || sub.ends_with("-tar") {
+            return Kind::Archive;
+        }
+        const PROGRAMS: &[&str] = &[
+            "application/x-executable",
+            "application/x-pie-executable",
+            "application/x-sharedlib",
+            "application/x-desktop",
+            "application/vnd.appimage",
+            "application/x-ms-dos-executable",
+        ];
+        if PROGRAMS.contains(&ct) {
+            return Kind::Program;
+        }
+        let document = ct == "application/pdf"
+            || ct == "application/rtf"
+            || ct == "application/epub+zip"
+            || ct == "application/msword"
+            || ct == "text/plain"
+            || ct == "text/markdown"
+            || ct.starts_with("application/vnd.oasis.opendocument")
+            || ct.starts_with("application/vnd.openxmlformats-officedocument")
+            || ct.starts_with("application/vnd.ms-");
+        if document {
+            return Kind::Document;
+        }
+        let code = top == "text"
+            || sub.starts_with("x-")
+                && (sub.ends_with("script") || sub.contains("source") || sub.ends_with("src"))
+            || matches!(
+                ct,
+                "application/json"
+                    | "application/xml"
+                    | "application/javascript"
+                    | "application/toml"
+                    | "application/yaml"
+                    | "application/x-yaml"
+                    | "application/sql"
+            );
+        if code {
+            return Kind::Code;
+        }
+        Kind::Other
+    }
+
+    /// One line icon per kind, so every item is drawn in the same style
+    /// (many specific types have no line icon in the icon theme). None for
+    /// folders, which keep theirs (Documents, Music, ...).
+    pub fn icon_name(self) -> Option<&'static str> {
+        Some(match self {
+            Kind::Folder => return None,
+            Kind::Image => "image-x-generic-symbolic",
+            Kind::Video => "video-x-generic-symbolic",
+            Kind::Audio => "audio-x-generic-symbolic",
+            Kind::Archive => "package-x-generic-symbolic",
+            Kind::Code => "utilities-terminal-symbolic",
+            Kind::Document => "x-office-document-symbolic",
+            Kind::Program => "application-x-executable-symbolic",
+            Kind::Other => "text-x-generic-symbolic",
+        })
+    }
+
+    /// CSS class of icons of this kind.
+    pub fn css_class(self) -> &'static str {
+        match self {
+            Kind::Folder => "zy-k-folder",
+            Kind::Image => "zy-k-image",
+            Kind::Video => "zy-k-video",
+            Kind::Audio => "zy-k-audio",
+            Kind::Archive => "zy-k-archive",
+            Kind::Code => "zy-k-code",
+            Kind::Document => "zy-k-doc",
+            Kind::Program => "zy-k-exec",
+            Kind::Other => "zy-k-file",
+        }
+    }
+}
+
+/// Theme settings from the ZYFT config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// Use the Omarchy palette (`theme = "omarchy"`, the default).
+    pub omarchy: bool,
+    /// See-through window (`glass`, default true).
+    pub glass: bool,
+    /// Line icons colored by kind (`icons = "line"`, the default).
+    pub line_icons: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            omarchy: true,
+            glass: true,
+            line_icons: true,
+        }
+    }
+}
+
+/// The theme's colors (`#rrggbb` values by name) and light/dark mode
+/// (GTK's own color scheme is set by Omarchy itself).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Palette {
+    colors: HashMap<String, String>,
+    pub dark: bool,
+}
+
+impl Palette {
+    /// Parses Omarchy's `colors.toml`: `name = "#rrggbb"` lines and
+    /// `mode = "dark"`. None without at least background, foreground and
+    /// accent.
+    pub fn parse(text: &str) -> Option<Palette> {
+        let mut colors = HashMap::new();
+        let mut dark = true;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            let value = match value.strip_prefix('"').or_else(|| value.strip_prefix('\'')) {
+                Some(rest) => rest.split(['"', '\'']).next().unwrap_or(""),
+                None => value.split_whitespace().next().unwrap_or(""),
+            };
+            if key == "mode" {
+                dark = value != "light";
+            } else if is_hex_color(value)
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                colors.insert(key.to_owned(), value.to_ascii_lowercase());
+            }
+        }
+        ["background", "foreground", "accent"]
+            .iter()
+            .all(|k| colors.contains_key(*k))
+            .then_some(Palette { colors, dark })
+    }
+
+    /// A color by name, else the first of `fallbacks` that exists.
+    fn get(&self, name: &str, fallbacks: &[&str]) -> String {
+        std::iter::once(name)
+            .chain(fallbacks.iter().copied())
+            .find_map(|k| self.colors.get(k))
+            .cloned()
+            .unwrap_or_else(|| self.colors["foreground"].clone())
+    }
+}
+
+fn is_hex_color(v: &str) -> bool {
+    let hex = v.strip_prefix('#').unwrap_or("");
+    matches!(hex.len(), 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The stylesheet for `palette`.
+pub fn css(p: &Palette, glass: bool) -> String {
+    let c = |name: &str, fb: &[&str]| p.get(name, fb);
+    let colors = [
+        ("zy_bg", c("background", &[])),
+        ("zy_bg_dark", c("dark_background", &["background"])),
+        (
+            "zy_bg_darker",
+            c("darker_background", &["dark_background", "background"]),
+        ),
+        (
+            "zy_bg_light",
+            c("lighter_background", &["selection", "background"]),
+        ),
+        ("zy_fg", c("foreground", &[])),
+        ("zy_accent", c("accent", &[])),
+        ("zy_red", c("red", &["accent"])),
+        ("zy_green", c("green", &["accent"])),
+        ("zy_yellow", c("yellow", &["accent"])),
+        ("zy_orange", c("orange", &["yellow", "accent"])),
+        ("zy_blue", c("blue", &["accent"])),
+        ("zy_magenta", c("magenta", &["accent"])),
+        ("zy_cyan", c("cyan", &["blue", "accent"])),
+        ("zy_bright_green", c("bright_green", &["green", "accent"])),
+    ];
+    let mut out = String::with_capacity(8192);
+    for (name, value) in &colors {
+        out.push_str(&format!("@define-color {name} {value};\n"));
+    }
+    // Secondary text is mixed from the theme's own foreground and
+    // background rather than taken from its "muted" color, which some
+    // themes make too dark to read: this way it always has contrast.
+    out.push_str(
+        "@define-color zy_fg_dim mix(@zy_fg, @zy_bg, 0.22);\n\
+         @define-color zy_muted mix(@zy_fg, @zy_bg, 0.42);\n",
+    );
+    // GTK's own named colors, so stock widgets (entries, dialogs, menus,
+    // checkboxes) follow the palette too.
+    out.push_str(
+        "@define-color accent_color @zy_accent;
+@define-color accent_bg_color @zy_accent;
+@define-color accent_fg_color @zy_bg;
+@define-color window_bg_color @zy_bg;
+@define-color window_fg_color @zy_fg;
+@define-color view_bg_color @zy_bg;
+@define-color view_fg_color @zy_fg;
+@define-color headerbar_bg_color @zy_bg;
+@define-color headerbar_fg_color @zy_fg;
+@define-color popover_bg_color @zy_bg_dark;
+@define-color popover_fg_color @zy_fg;
+@define-color dialog_bg_color @zy_bg;
+@define-color dialog_fg_color @zy_fg;
+@define-color card_bg_color alpha(@zy_fg, 0.04);
+@define-color sidebar_bg_color @zy_bg;
+@define-color theme_bg_color @zy_bg;
+@define-color theme_fg_color @zy_fg;
+@define-color theme_base_color @zy_bg;
+@define-color theme_text_color @zy_fg;
+@define-color theme_selected_bg_color alpha(@zy_accent, 0.35);
+@define-color theme_selected_fg_color @zy_fg;
+@define-color borders alpha(@zy_fg, 0.08);
+",
+    );
+    // Light backgrounds need more cover to keep text readable over a dark
+    // wallpaper.
+    let window_bg = match (glass, p.dark) {
+        (false, _) => "@zy_bg",
+        (true, true) => "alpha(@zy_bg, 0.80)",
+        (true, false) => "alpha(@zy_bg, 0.90)",
+    };
+    out.push_str(&format!(
+        "window {{ background-color: @zy_bg; color: @zy_fg; }}
+window.zyft {{
+  background-color: {window_bg};
+  background-image:
+    radial-gradient(circle at 0% 0%, alpha(@zy_accent, 0.16), transparent 45%),
+    radial-gradient(circle at 100% 100%, alpha(@zy_magenta, 0.07), transparent 40%);
+  transition: background-color 500ms ease, color 500ms ease;
+}}
+"
+    ));
+    out.push_str(STATIC_CSS);
+    out
+}
+
+/// Rules that only use the `@zy_*` colors.
+const STATIC_CSS: &str = r#"
+/* Header: no bar, the path floats in the glass. */
+window.zyft headerbar {
+  background: transparent; box-shadow: none; border: none;
+  color: @zy_fg; min-height: 46px;
+}
+/* Header buttons: small, round and see-through, kept off the window's
+   top edge; only hover and the active view show a soft circle / pill. */
+window.zyft headerbar button {
+  min-width: 30px; min-height: 30px; padding: 0 4px; margin: 6px 0;
+  border-radius: 999px; border: none; box-shadow: none;
+  background: transparent; color: @zy_fg_dim;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+window.zyft headerbar .linked { background: transparent; }
+window.zyft headerbar .linked > button { border-radius: 999px; margin-right: 2px; }
+window.zyft headerbar button:hover { background: alpha(@zy_fg, 0.09); color: @zy_fg; }
+window.zyft headerbar button:disabled { color: alpha(@zy_fg, 0.25); background: transparent; }
+window.zyft headerbar button:checked { background: alpha(@zy_accent, 0.22); color: @zy_fg; }
+window.zyft headerbar .zyft-crumbs button { margin: 8px 0; min-width: 0; min-height: 28px; padding: 0 10px; }
+.zyft-crumbs button {
+  border-radius: 999px; padding: 2px 10px; min-height: 26px;
+  color: @zy_fg_dim; transition: all 160ms ease;
+}
+.zyft-crumbs button:hover { background: alpha(@zy_fg, 0.07); color: @zy_fg; }
+.zyft-crumbs button.zyft-crumb-current {
+  background: alpha(@zy_accent, 0.20); color: @zy_fg;
+  box-shadow: inset 0 0 0 1px alpha(@zy_accent, 0.35);
+}
+.zyft-crumbs .zyft-crumb-current image { color: @zy_accent; }
+.zyft-crumbs .zyft-crumb-sep { color: alpha(@zy_muted, 0.45); margin: 0 1px; }
+
+/* Everything inside the window is see-through. */
+window.zyft scrolledwindow, window.zyft viewport, window.zyft columnview,
+window.zyft listview, window.zyft gridview, window.zyft stack,
+window.zyft notebook, window.zyft notebook > stack,
+window.zyft searchbar > revealer > box { background: transparent; }
+/* A hairline in the middle of the (wider) paned handle. */
+window.zyft paned > separator {
+  background: none;
+  background-image: linear-gradient(alpha(@zy_fg, 0.07), alpha(@zy_fg, 0.07));
+  background-size: 1px 100%; background-repeat: no-repeat; background-position: center;
+}
+window.zyft separator { background: alpha(@zy_fg, 0.06); }
+
+/* Sidebar: quiet rows, the active place is an accent pill with a rail. */
+.navigation-sidebar { background: transparent; padding: 4px 0; }
+.navigation-sidebar > row {
+  border-radius: 10px; margin: 1px 8px; padding: 6px 10px;
+  color: @zy_fg_dim; transition: background-color 160ms ease, color 160ms ease;
+}
+.navigation-sidebar > row:hover { background: alpha(@zy_fg, 0.06); color: @zy_fg; }
+.navigation-sidebar > row:selected {
+  background: alpha(@zy_accent, 0.20); color: @zy_fg;
+  box-shadow: inset 3px 0 0 @zy_accent;
+}
+.navigation-sidebar > row:selected image { color: @zy_accent; }
+
+/* File list. */
+window.zyft columnview > header { padding: 0 8px; }
+window.zyft columnview > header > button {
+  background: transparent; border: none; box-shadow: none;
+  color: @zy_muted; font-size: 0.78em; font-weight: 700; letter-spacing: 0.08em;
+  padding: 8px 8px 6px;
+}
+window.zyft columnview > header > button:hover { color: @zy_fg; }
+window.zyft columnview > header > button sort-indicator { color: @zy_accent; }
+window.zyft columnview > listview { padding: 0 8px 8px; }
+window.zyft columnview > listview > row {
+  border-radius: 9px; border: none; background: transparent;
+  transition: background-color 120ms ease;
+}
+window.zyft columnview > listview > row:hover { background: alpha(@zy_fg, 0.05); }
+window.zyft columnview > listview > row:selected {
+  background: alpha(@zy_accent, 0.24); color: @zy_fg;
+}
+window.zyft columnview > listview > row:selected:focus-within {
+  background: alpha(@zy_accent, 0.30);
+}
+window.zyft columnview > listview > row > cell { border: none; }
+.zyft-meta { color: @zy_muted; font-feature-settings: "tnum"; }
+.zyft-meta.dim-label, .zyft-crumb-sep.dim-label { opacity: 1; }
+row:selected .zyft-meta { color: @zy_fg_dim; }
+treeexpander expander { color: alpha(@zy_muted, 0.8); }
+treeexpander expander:hover { color: @zy_accent; }
+
+/* Icon view: soft tiles. */
+window.zyft gridview { padding: 8px; }
+window.zyft gridview > child {
+  border-radius: 16px; padding: 6px; background: transparent;
+  transition: background-color 140ms ease;
+}
+window.zyft gridview > child:hover { background: alpha(@zy_fg, 0.05); }
+window.zyft gridview > child:selected { background: alpha(@zy_accent, 0.24); color: @zy_fg; }
+
+rubberband {
+  background: alpha(@zy_accent, 0.14);
+  border: 1px solid alpha(@zy_accent, 0.7); border-radius: 6px;
+}
+
+/* The palette as a map: icon color by kind. */
+.zy-k-folder  { color: @zy_accent; }
+.zy-k-image   { color: @zy_magenta; }
+.zy-k-video   { color: @zy_red; }
+.zy-k-audio   { color: @zy_green; }
+.zy-k-archive { color: @zy_orange; }
+.zy-k-code    { color: @zy_cyan; }
+.zy-k-doc     { color: @zy_yellow; }
+.zy-k-exec    { color: @zy_bright_green; }
+.zy-k-file    { color: @zy_muted; }
+
+/* Status bar: small and monospaced, like a terminal's. */
+.zyft-status { color: @zy_muted; font-family: monospace; font-size: 0.84em; }
+.zyft-status label.error { color: @zy_red; }
+.zyft-status-sep { background: alpha(@zy_fg, 0.06); }
+
+/* Composition bar: the folder's makeup in palette colors. */
+.zy-composition { margin: 0 6px; }
+.zy-seg {
+  background-color: currentColor; min-height: 5px; border-radius: 999px;
+  opacity: 0.85; transition: opacity 150ms ease, min-height 150ms ease;
+}
+.zy-seg:hover { opacity: 1; min-height: 9px; }
+
+/* Tabs. */
+window.zyft notebook > header { background: transparent; border: none; box-shadow: none; }
+window.zyft notebook > header tab { border-radius: 10px; margin: 4px 2px; color: @zy_fg_dim; }
+window.zyft notebook > header tab:checked {
+  background: alpha(@zy_accent, 0.18); color: @zy_fg;
+  box-shadow: inset 0 -2px 0 @zy_accent;
+}
+
+/* Controls. */
+scrollbar { background: transparent; border: none; }
+scrollbar slider { background: alpha(@zy_fg, 0.22); border-radius: 999px; min-width: 4px; min-height: 4px; }
+scrollbar slider:hover, scrollbar slider:active { background: @zy_accent; }
+progressbar > trough { background: alpha(@zy_fg, 0.10); border-radius: 999px; min-height: 4px; }
+progressbar > trough > progress { background: @zy_accent; border-radius: 999px; }
+popover > contents {
+  background: @zy_bg_dark; color: @zy_fg; border-radius: 14px;
+  border: 1px solid alpha(@zy_accent, 0.22);
+}
+popover > arrow { background: @zy_bg_dark; border: 1px solid alpha(@zy_accent, 0.22); }
+popover modelbutton { border-radius: 8px; }
+popover modelbutton:hover, popover modelbutton:selected { background: alpha(@zy_accent, 0.22); }
+popover modelbutton accelerator { color: @zy_muted; }
+entry { border-radius: 10px; }
+entry:focus-within { outline: 2px solid alpha(@zy_accent, 0.6); outline-offset: -2px; }
+selection, text selection { background: alpha(@zy_accent, 0.40); color: @zy_fg; }
+button.suggested-action { background: @zy_accent; color: @zy_bg; }
+button.suggested-action:hover { background: alpha(@zy_accent, 0.85); }
+button.destructive-action { background: @zy_red; color: @zy_bg; }
+check:checked, radio:checked, switch:checked { background-color: @zy_accent; color: @zy_bg; }
+tooltip > box, tooltip { background: @zy_bg_darker; color: @zy_fg; border-radius: 8px; }
+"#;
+
+thread_local! {
+    static SETTINGS: Cell<Settings> = Cell::new(Settings::default());
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    static MONITOR: RefCell<Option<gio::FileMonitor>> = const { RefCell::new(None) };
+    static PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True while the Omarchy palette is applied.
+pub fn active() -> bool {
+    ACTIVE.with(Cell::get)
+}
+
+/// True when item icons should be colored line icons.
+pub fn line_icons() -> bool {
+    ACTIVE.with(Cell::get) && SETTINGS.with(Cell::get).line_icons
+}
+
+/// Omarchy's "current" folder (the theme is `theme/` inside it).
+fn current_dir() -> PathBuf {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| glib::home_dir().join(".local/state"));
+    state.join("omarchy/current")
+}
+
+fn colors_paths() -> [PathBuf; 2] {
+    [
+        current_dir().join("theme/colors.toml"),
+        // Older Omarchy kept the current theme under ~/.config.
+        glib::home_dir().join(".config/omarchy/current/theme/colors.toml"),
+    ]
+}
+
+/// Applies the theme at startup: one small file read (the palette), so the
+/// first frame already has the right colors. Watching for theme changes
+/// starts after the first frame.
+pub fn install(settings: Settings) {
+    SETTINGS.with(|s| s.set(settings));
+    if !settings.omarchy {
+        return;
+    }
+    let palette = colors_paths()
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| Palette::parse(&t));
+    match palette {
+        Some(p) => apply(&p),
+        None => tracing::info!("no Omarchy theme colors found; using the GTK theme"),
+    }
+    glib::idle_add_local_once(watch);
+}
+
+fn apply(palette: &Palette) {
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let css = css(palette, SETTINGS.with(Cell::get).glass);
+    PROVIDER.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let provider = cell.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            provider.connect_parsing_error(|_, section, error| {
+                tracing::warn!("theme css {}: {}", section, error.message());
+            });
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            provider
+        });
+        provider.load_from_string(&css);
+    });
+    ACTIVE.with(|a| a.set(true));
+}
+
+/// Watches Omarchy's current-theme folder; `omarchy-theme-set` replaces
+/// files there, then ZYFT reloads the palette (debounced, read async).
+fn watch() {
+    let dir = gio::File::for_path(current_dir());
+    let monitor =
+        match dir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!("not watching the Omarchy theme: {}", e.message());
+                return;
+            }
+        };
+    monitor.connect_changed(|_, file, other, event| {
+        use gio::FileMonitorEvent as E;
+        if !matches!(
+            event,
+            E::Created
+                | E::ChangesDoneHint
+                | E::Deleted
+                | E::MovedIn
+                | E::Renamed
+                | E::AttributeChanged
+        ) {
+            return;
+        }
+        let names = [Some(file.clone()), other.cloned()];
+        let relevant = names.iter().flatten().any(|f| {
+            f.basename()
+                .is_some_and(|n| n.to_str().is_some_and(|n| n.starts_with("theme")))
+        });
+        if relevant && !PENDING.with(|p| p.replace(true)) {
+            glib::timeout_add_local_once(Duration::from_millis(250), reload);
+        }
+    });
+    MONITOR.with(|m| m.replace(Some(monitor)));
+}
+
+fn reload() {
+    PENDING.with(|p| p.set(false));
+    glib::spawn_future_local(async {
+        for path in colors_paths() {
+            let file = gio::File::for_path(&path);
+            if let Ok((bytes, _)) = file.load_contents_future().await {
+                if let Some(p) = std::str::from_utf8(&bytes).ok().and_then(Palette::parse) {
+                    tracing::info!("Omarchy theme changed: recoloring");
+                    apply(&p);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r##"
+# Generated by Aether for Omarchy v4.
+mode = "dark"
+accent = "#5d84b2"
+background = "#121212"
+foreground = "#FFFFFF"
+magenta = "#b963be"
+bogus = "not a color"
+"##;
+
+    #[test]
+    fn parses_palette() {
+        let p = Palette::parse(SAMPLE).unwrap();
+        assert!(p.dark);
+        assert_eq!(p.get("accent", &[]), "#5d84b2");
+        assert_eq!(p.get("foreground", &[]), "#ffffff");
+        assert_eq!(p.get("cyan", &["magenta"]), "#b963be");
+        assert!(!p.colors.contains_key("bogus"));
+        let light = Palette::parse(&SAMPLE.replace("\"dark\"", "\"light\"")).unwrap();
+        assert!(!light.dark);
+        assert!(Palette::parse("accent = \"#ffffff\"").is_none());
+    }
+
+    #[test]
+    fn css_defines_every_color() {
+        let css = css(&Palette::parse(SAMPLE).unwrap(), true);
+        for name in ["zy_bg", "zy_accent", "zy_cyan", "zy_bright_green"] {
+            assert!(css.contains(&format!("@define-color {name} #")), "{name}");
+        }
+        assert!(css.contains("alpha(@zy_bg, 0.80)"));
+        let solid = super::css(&Palette::parse(SAMPLE).unwrap(), false);
+        assert!(!solid.contains("alpha(@zy_bg, 0.80)"));
+    }
+
+    #[test]
+    fn kinds() {
+        assert_eq!(Kind::of("inode/directory", false), Kind::Folder);
+        assert_eq!(Kind::of("", true), Kind::Folder);
+        assert_eq!(Kind::of("image/png", false), Kind::Image);
+        assert_eq!(Kind::of("video/mp4", false), Kind::Video);
+        assert_eq!(Kind::of("audio/flac", false), Kind::Audio);
+        assert_eq!(Kind::of("application/zip", false), Kind::Archive);
+        assert_eq!(
+            Kind::of("application/x-compressed-tar", false),
+            Kind::Archive
+        );
+        assert_eq!(
+            Kind::of("application/x-zstd-compressed-tar", false),
+            Kind::Archive
+        );
+        assert_eq!(Kind::of("text/rust", false), Kind::Code);
+        assert_eq!(Kind::of("application/x-shellscript", false), Kind::Code);
+        assert_eq!(Kind::of("application/json", false), Kind::Code);
+        assert_eq!(Kind::of("text/plain", false), Kind::Document);
+        assert_eq!(Kind::of("application/pdf", false), Kind::Document);
+        assert_eq!(Kind::of("application/x-executable", false), Kind::Program);
+        assert_eq!(Kind::of("application/octet-stream", false), Kind::Other);
+    }
+}

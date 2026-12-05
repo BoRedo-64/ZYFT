@@ -44,6 +44,7 @@ impl Shell {
             .title("ZYFT")
             .default_width(1000)
             .default_height(650)
+            .css_classes(["zyft"])
             .build();
         let header = gtk::HeaderBar::new();
         window.set_titlebar(Some(&header));

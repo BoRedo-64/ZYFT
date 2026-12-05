@@ -12,6 +12,7 @@ mod places;
 mod properties;
 mod search;
 mod sidebar;
+mod theme;
 mod thumbs;
 mod undo;
 mod view;
@@ -85,6 +86,7 @@ fn main() -> glib::ExitCode {
         app.add_action(&show_hidden);
         config::set_view_prefs(config.view_prefs());
         config::set_columns(config.columns.clone().unwrap_or_default());
+        theme::install(config.look);
         START_DIR.with(|d| d.replace(config.start_dir));
         app.set_accels_for_action("win.toggle-hidden", &["<Control>h"]);
 

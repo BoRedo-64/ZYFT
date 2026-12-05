@@ -20,7 +20,7 @@ use gtk::{gio, glib};
 /// file contents; `standard::icon` and `standard::fast-content-type` use the
 /// fast, name-based guess.
 pub const LIST_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
-standard::icon,standard::fast-content-type,standard::size,standard::is-hidden,\
+standard::icon,standard::symbolic-icon,standard::fast-content-type,standard::size,standard::is-hidden,\
 standard::is-backup,standard::target-uri,time::modified,time::access,time::created,\
 owner::user,owner::group,unix::mode";
 

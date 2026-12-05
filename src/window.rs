@@ -19,6 +19,7 @@ use crate::view::model::{self, FileModel};
 
 mod archives;
 mod batch_rename;
+mod composition;
 mod create;
 mod dnd;
 mod extras;
@@ -75,6 +76,8 @@ enum PendingFocus {
 
 pub struct ZyftWindow {
     window: gtk::ApplicationWindow,
+    /// Status bar: the folder's makeup by kind, in the palette's colors.
+    composition: composition::Composition,
     /// The window this tab is in.
     shell: Weak<tabs::Shell>,
     /// This tab's header bar contents (shown while the tab is current).
@@ -266,6 +269,7 @@ impl ZyftWindow {
         history_box.append(&forward_btn);
 
         let crumbs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        crumbs.add_css_class("zyft-crumbs");
         let crumbs_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::External)
             .vscrollbar_policy(gtk::PolicyType::Never)
@@ -339,6 +343,8 @@ impl ZyftWindow {
             .margin_bottom(4)
             .build();
         status_bar.append(&item_count);
+        let composition = composition::Composition::new();
+        status_bar.append(&composition.bar);
         status_bar.append(&notice);
         let ops = fileops::OpsState::new();
         status_bar.append(&ops.status_widgets);
@@ -347,7 +353,10 @@ impl ZyftWindow {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&search.bar);
         root.append(&paned);
-        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let status_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+        status_sep.add_css_class("zyft-status-sep");
+        root.append(&status_sep);
+        status_bar.add_css_class("zyft-status");
         root.append(&status_bar);
         root.set_hexpand(true);
         root.set_vexpand(true);
@@ -381,6 +390,7 @@ impl ZyftWindow {
         let forward_action = gio::SimpleAction::new("forward", None);
 
         Self {
+            composition,
             window,
             shell: Rc::downgrade(shell),
             header_box,
@@ -857,6 +867,7 @@ impl ZyftWindow {
         self.install_create_actions();
         self.install_select_actions();
         self.install_extra_actions();
+        self.install_composition();
 
         // Closing a right-click menu must leave focus in the view.
         for menu in [
@@ -1736,6 +1747,7 @@ impl ZyftWindow {
             if i > 0 {
                 let sep = gtk::Label::new(Some("/"));
                 sep.add_css_class("dim-label");
+                sep.add_css_class("zyft-crumb-sep");
                 self.crumbs.append(&sep);
             }
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -1751,6 +1763,9 @@ impl ZyftWindow {
             }
             let button = gtk::Button::builder().child(&content).build();
             button.add_css_class("flat");
+            if i == last {
+                button.add_css_class("zyft-crumb-current");
+            }
             button.set_tooltip_text(Some(&file.parse_name()));
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {

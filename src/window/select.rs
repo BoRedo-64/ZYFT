@@ -102,7 +102,7 @@ impl ZyftWindow {
     }
 
     /// Replaces the selection with `positions` and shows the first.
-    fn select_positions(self: &Rc<Self>, positions: &[u32]) {
+    pub(super) fn select_positions(self: &Rc<Self>, positions: &[u32]) {
         let n = self.model.sorted.n_items();
         let selected = gtk::Bitset::new_empty();
         for &p in positions {

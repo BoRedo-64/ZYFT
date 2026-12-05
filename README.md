@@ -191,6 +191,34 @@ thumbnail, size and date of the existing and the incoming one.
 The context menu also has Open With… and Open Terminal Here (`$TERMINAL`,
 else `xdg-terminal-exec`, else `alacritty`, started in the current folder).
 
+## Look: Prism (Omarchy theme)
+
+On Omarchy, ZYFT takes its colors from the current theme
+(`~/.local/state/omarchy/current/theme/colors.toml`) and recolors itself
+within a moment when you switch themes (`omarchy-theme-set`, the theme
+menu), without a restart. Light themes work too.
+
+- **Glass**: the window is see-through and Hyprland blurs the wallpaper
+  behind it (like Omarchy's own glass apps), with a faint glow of the
+  theme's accent in the corner. Dialogs stay opaque.
+- **The palette as a map**: every item gets a line icon in the color its
+  kind has in your theme: folders in the accent, documents yellow, code
+  cyan, images magenta, video red, audio green, archives orange, programs
+  bright green, anything else grey. Image thumbnails still show in the
+  icon view.
+- **Composition bar**: the status bar shows what the folder is made of, as
+  a small bar in those colors, one segment per kind sized by count. Hover
+  a segment for the count; click it to select every item of that kind
+  (all images, all archives...).
+- **Pills**: the selection, the active place in the sidebar and the
+  current folder in the path bar are soft accent pills; the header has no
+  bar; sizes, dates and the status bar are in the monospace font.
+
+Secondary text is mixed from the theme's foreground and background, so it
+stays readable even with themes whose "muted" color is very dark. Without
+Omarchy (no `colors.toml`), or with `theme = "system"`, ZYFT uses the plain
+GTK theme and full-color icons. The look adds about 5 ms to a cold start.
+
 ## File operations and safety
 
 - Nothing is ever deleted permanently: Delete moves to the Trash, and
@@ -222,6 +250,9 @@ view = "list"                  # "list" or "grid" (icons); saved on change
 list_zoom = 0                  # 0..4, saved on change
 grid_zoom = 1                  # 0..4, saved on change
 columns = "type,owner"         # extra list columns; ☰ > Visible Columns
+theme = "omarchy"              # "omarchy" (default) or "system" (plain GTK)
+glass = true                   # see-through window (Omarchy look)
+icons = "line"                 # "line" (colored by kind) or "color"
 ```
 
 Extra columns: `type`, `owner`, `group`, `permissions`, `accessed`,

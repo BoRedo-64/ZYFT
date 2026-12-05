@@ -26,6 +26,8 @@ pub struct Config {
     pub grid_zoom: Option<u8>,
     /// Optional list columns shown: `columns = "type,owner"`.
     pub columns: Option<Vec<String>>,
+    /// Look: `theme = "omarchy" | "system"`, `glass`, `icons = "line" | "color"`.
+    pub look: crate::theme::Settings,
 }
 
 /// View settings new windows start with: the config's, then whatever was
@@ -223,6 +225,31 @@ fn parse_with_home(text: &str, home: &std::path::Path) -> (Config, Vec<String>) 
                     n + 1
                 )),
             },
+            "theme" => match parse_value(raw) {
+                Value::Str(s) if s == "omarchy" || s == "system" => {
+                    config.look.omarchy = s == "omarchy";
+                }
+                _ => warnings.push(format!(
+                    "line {}: theme must be \"omarchy\" or \"system\", got {raw}",
+                    n + 1
+                )),
+            },
+            "glass" => match parse_value(raw) {
+                Value::Bool(b) => config.look.glass = b,
+                _ => warnings.push(format!(
+                    "line {}: glass must be true or false, got {raw}",
+                    n + 1
+                )),
+            },
+            "icons" => match parse_value(raw) {
+                Value::Str(s) if s == "line" || s == "color" => {
+                    config.look.line_icons = s == "line";
+                }
+                _ => warnings.push(format!(
+                    "line {}: icons must be \"line\" or \"color\", got {raw}",
+                    n + 1
+                )),
+            },
             "list_zoom" | "grid_zoom" => {
                 let level = match parse_value(raw) {
                     Value::Other(v) => v.parse::<u8>().ok().filter(|l| *l <= MAX_ZOOM),
@@ -414,6 +441,16 @@ mod tests {
         );
         assert_eq!(w.len(), 1);
         assert_eq!(parse("").0.columns, None);
+    }
+
+    #[test]
+    fn parses_look() {
+        let (c, w) = parse("theme = \"system\"\nglass = false\nicons = \"color\"\n");
+        assert!(w.is_empty());
+        assert!(!c.look.omarchy && !c.look.glass && !c.look.line_icons);
+        let d = parse("").0.look;
+        assert!(d.omarchy && d.glass && d.line_icons);
+        assert_eq!(parse("theme = \"neon\"").1.len(), 1);
     }
 
     #[test]
