@@ -46,10 +46,6 @@ impl ZyftWindow {
 
     fn apply_history(self: &Rc<Self>, is_undo: bool) {
         let word = if is_undo { "undo" } else { "redo" };
-        if self.ops.running.borrow().is_some() {
-            self.show_info("Another operation is still running");
-            return;
-        }
         let Some(op) = undo::take(is_undo) else {
             self.show_info(&format!("Nothing to {word}"));
             return;
@@ -175,28 +171,66 @@ impl ZyftWindow {
                     }
                 }
             }
-            Op::Trashed(paths) => {
+            Op::NewFile { uri, kind } => {
                 if is_undo {
+                    if let Some(r) = self.trash_uris(vec![uri.clone()]).await {
+                        out.errors = r.errors;
+                        if out.errors.is_empty() {
+                            out.keep = Some(op.clone());
+                        }
+                    }
+                } else {
+                    let file = gio::File::for_uri(uri);
+                    match super::create::make_new(&file, kind).await {
+                        Ok(()) => {
+                            out.shown.push(file);
+                            out.keep = Some(op.clone());
+                        }
+                        Err(e) => out.errors.push(format!(
+                            "Cannot create “{}”: {}",
+                            file.parse_name(),
+                            e.message()
+                        )),
+                    }
+                }
+            }
+            Op::Trashed(paths) | Op::Restored(paths) => {
+                let was_restore = matches!(op, Op::Restored(_));
+                // Undoing a trash restores; undoing a restore trashes.
+                let kept = if is_undo != was_restore {
                     let p = paths.clone();
-                    if let Some(report) = self
+                    match self
                         .run_operation("Restoring from the trash", move |_| trash::restore(&p))
                         .await
                     {
-                        out.shown = report.restored.iter().map(gio::File::for_path).collect();
-                        out.errors = report.errors;
-                        // What came back can be trashed again by redo.
-                        out.keep = Some(Op::Trashed(report.restored));
+                        Some(report) => {
+                            out.shown = report.restored.iter().map(gio::File::for_path).collect();
+                            out.errors = report.errors;
+                            report.restored
+                        }
+                        None => Vec::new(),
                     }
                 } else {
                     let uris = paths
                         .iter()
                         .map(|p| gio::File::for_path(p).uri().to_string())
                         .collect();
-                    if let Some(r) = self.trash_uris(uris).await {
-                        out.errors = r.errors;
-                        out.keep = Some(Op::Trashed(r.trashed));
+                    match self.trash_uris(uris).await {
+                        Some(r) => {
+                            out.errors = r.errors;
+                            r.trashed
+                        }
+                        None => Vec::new(),
                     }
-                }
+                };
+                // What was done can be done the other way again.
+                out.keep = (!kept.is_empty()).then_some({
+                    if was_restore {
+                        Op::Restored(kept)
+                    } else {
+                        Op::Trashed(kept)
+                    }
+                });
             }
             Op::Made(uris) => {
                 if is_undo {
@@ -206,9 +240,6 @@ impl ZyftWindow {
                 }
                 // Not redoable: the archive would have to be made again.
             }
-        }
-        if matches!(&out.keep, Some(Op::Trashed(v)) if v.is_empty()) {
-            out.keep = None;
         }
         out
     }

@@ -401,10 +401,132 @@ fn permissions(rows: &Rows, file: &gio::File, info: &gio::FileInfo) {
         rows.add_widget("Execute", &exec);
     }
     rows.add_widget("Mode", &bits);
+    if is_dir && mine {
+        if let Some(path) = file.path() {
+            let button = gtk::Button::with_label("Change Permissions for Enclosed Files…");
+            button.set_halign(gtk::Align::Start);
+            let mode = mode.clone();
+            button.connect_clicked(move |b| {
+                if let Some(parent) = b.root().and_downcast::<gtk::Window>() {
+                    ask_enclosed(&parent, path.clone(), mode.get());
+                }
+            });
+            rows.add_widget("", &button);
+        }
+    }
     if !mine {
         rows.add("", "Only the owner can change permissions.");
     }
     rows.add_widget("", &status);
+}
+
+/// "Change Permissions for Enclosed Files": access levels for the files
+/// and for the folders inside `dir`, preset from the folder's own mode,
+/// applied in a worker thread (symlinks skipped, same filesystem only).
+fn ask_enclosed(parent: &gtk::Window, dir: PathBuf, dir_mode: u32) {
+    let dialog = dialogs::dialog_window(parent, "Change Permissions for Enclosed Files");
+    let root = dialogs::padded_box();
+    let heading = gtk::Label::new(Some("Change Permissions for Enclosed Files"));
+    heading.set_xalign(0.0);
+    heading.add_css_class("heading");
+    root.append(&heading);
+    let grid = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(12)
+        .build();
+    for (col, title) in [(1, "Files"), (2, "Folders")] {
+        let l = gtk::Label::new(Some(title));
+        l.add_css_class("dim-label");
+        grid.attach(&l, col, 0, 1, 1);
+    }
+    let preset = props::TreeLevels::from_dir_mode(dir_mode);
+    let mut file_dd = Vec::new();
+    let mut dir_dd = Vec::new();
+    for (row, who) in ["Owner", "Group", "Others"].into_iter().enumerate() {
+        let l = gtk::Label::new(Some(who));
+        l.set_xalign(1.0);
+        let r = i32::try_from(row).unwrap_or(0) + 1;
+        grid.attach(&l, 0, r, 1, 1);
+        let f = gtk::DropDown::from_strings(&props::FILE_LEVELS);
+        f.set_selected(u32::try_from(preset.files[row]).unwrap_or(0));
+        let d = gtk::DropDown::from_strings(&props::DIR_LEVELS);
+        d.set_selected(u32::try_from(preset.dirs[row]).unwrap_or(0));
+        grid.attach(&f, 1, r, 1, 1);
+        grid.attach(&d, 2, r, 1, 1);
+        file_dd.push(f);
+        dir_dd.push(d);
+    }
+    root.append(&grid);
+    let note = gtk::Label::new(Some(
+        "Applies to everything inside this folder. Execute permission of files is kept.",
+    ));
+    note.set_wrap(true);
+    note.set_xalign(0.0);
+    note.add_css_class("dim-label");
+    root.append(&note);
+    let status = gtk::Label::new(None);
+    status.set_xalign(0.0);
+    status.set_wrap(true);
+    root.append(&status);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Close");
+    let ok = gtk::Button::with_label("Change");
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    root.append(&buttons);
+    dialog.set_child(Some(&root));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = stop.clone();
+    dialog.connect_close_request(move |_| {
+        s.store(true, Ordering::Relaxed);
+        glib::Propagation::Proceed
+    });
+    let d = dialog.clone();
+    cancel.connect_clicked(move |_| d.close());
+    ok.connect_clicked(move |ok| {
+        let pick =
+            |v: &[gtk::DropDown]| -> [usize; 3] { [0, 1, 2].map(|i| v[i].selected() as usize) };
+        let levels = props::TreeLevels {
+            files: pick(&file_dd),
+            dirs: pick(&dir_dd),
+        };
+        ok.set_sensitive(false);
+        status.remove_css_class("error");
+        status.set_text("Changing…");
+        let (dir, stop, status, ok) = (dir.clone(), stop.clone(), status.clone(), ok.clone());
+        glib::spawn_future_local(async move {
+            let result =
+                gio::spawn_blocking(move || props::apply_tree_levels(&dir, &levels, &stop)).await;
+            ok.set_sensitive(true);
+            match result {
+                Ok(r) if r.errors.is_empty() => status.set_text(&format!(
+                    "Changed {} item{}",
+                    r.changed,
+                    plural_u64(r.changed)
+                )),
+                Ok(r) => {
+                    status.add_css_class("error");
+                    status.set_text(&format!(
+                        "Changed {} item{}; failed:\n{}",
+                        r.changed,
+                        plural_u64(r.changed),
+                        r.errors
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                }
+                Err(_) => status.set_text("Failed unexpectedly"),
+            }
+        });
+    });
+    dialog.present();
+    cancel.grab_focus();
 }
 
 fn format_bytes(bytes: u64) -> String {

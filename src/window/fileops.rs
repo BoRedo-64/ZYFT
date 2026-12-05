@@ -55,7 +55,65 @@ const ITEM_ACTIONS: &[&str] = &[
     "preview",
     "copy-to-other-pane",
     "move-to-other-pane",
+    "restore",
+    "delete-permanently",
+    "make-link",
 ];
+
+thread_local! {
+    /// Names that running pastes (any window) will create, per folder URI.
+    static RESERVED: RefCell<HashMap<String, HashSet<OsString>>> = RefCell::default();
+}
+
+/// Holds names in `RESERVED` until dropped (the operation ended).
+struct Reservation {
+    dir: String,
+    names: Vec<OsString>,
+}
+
+impl Reservation {
+    fn new(dir: String, names: Vec<OsString>) -> Self {
+        RESERVED.with(|r| {
+            r.borrow_mut()
+                .entry(dir.clone())
+                .or_default()
+                .extend(names.iter().cloned());
+        });
+        Self { dir, names }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        RESERVED.with(|r| {
+            let mut r = r.borrow_mut();
+            if let Some(set) = r.get_mut(&self.dir) {
+                for n in &self.names {
+                    set.remove(n);
+                }
+                if set.is_empty() {
+                    r.remove(&self.dir);
+                }
+            }
+        });
+    }
+}
+
+/// Names other running pastes will create in `dir`.
+fn reserved_in(dir: &str) -> HashSet<OsString> {
+    RESERVED.with(|r| r.borrow().get(dir).cloned().unwrap_or_default())
+}
+
+/// One running file operation of this window.
+pub(super) struct Running {
+    pub(super) ctl: Arc<Control>,
+    label: String,
+    started: Instant,
+    /// Its row in the operations list.
+    row: gtk::Box,
+    bar: gtk::ProgressBar,
+    text: gtk::Label,
+}
 
 pub(super) struct OpsState {
     pub status_widgets: gtk::Box,
@@ -63,8 +121,14 @@ pub(super) struct OpsState {
     progress_bar: gtk::ProgressBar,
     progress_label: gtk::Label,
     cancel_button: gtk::Button,
+    /// Shown instead of Cancel while several operations run: opens the
+    /// list of them, each with its own progress and Cancel.
+    ops_button: gtk::MenuButton,
+    ops_list: gtk::Box,
+    /// Polls progress while anything runs.
+    poll: RefCell<Option<glib::SourceId>>,
     find_label: gtk::Label,
-    pub(super) running: RefCell<Option<Arc<Control>>>,
+    pub(super) running: RefCell<Vec<Running>>,
     /// Original paths of the last batch moved to the trash from this window.
     find_buffer: RefCell<String>,
     find_time: Cell<Option<Instant>>,
@@ -73,6 +137,12 @@ pub(super) struct OpsState {
     pub background_menu: gio::Menu,
     /// Right click on empty space in the Trash (and on the Trash place).
     pub trash_menu: gio::Menu,
+    /// Holds the Scripts submenu while there are scripts.
+    pub scripts_section: gio::Menu,
+    /// New Document submenu, filled from the templates folder on open.
+    pub templates_menu: gio::Menu,
+    /// Right click on items in the Trash view.
+    pub trash_item_menu: gio::Menu,
     /// "Empty Trash" in the status bar, shown while viewing the Trash.
     empty_trash_button: gtk::Button,
     selection_scheduled: Cell<bool>,
@@ -85,6 +155,7 @@ impl OpsState {
     pub fn new() -> Self {
         let progress_label = gtk::Label::builder()
             .ellipsize(pango::EllipsizeMode::Middle)
+            .width_chars(12)
             .max_width_chars(40)
             .build();
         let progress_bar = gtk::ProgressBar::builder()
@@ -94,10 +165,23 @@ impl OpsState {
         let cancel_button = gtk::Button::from_icon_name("process-stop-symbolic");
         cancel_button.set_tooltip_text(Some("Cancel"));
         cancel_button.add_css_class("flat");
+        let ops_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        ops_list.set_margin_top(6);
+        ops_list.set_margin_bottom(6);
+        ops_list.set_margin_start(6);
+        ops_list.set_margin_end(6);
+        let ops_button = gtk::MenuButton::builder()
+            .icon_name("view-list-symbolic")
+            .tooltip_text("Show operations")
+            .popover(&gtk::Popover::builder().child(&ops_list).build())
+            .visible(false)
+            .build();
+        ops_button.add_css_class("flat");
         let progress_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         progress_box.append(&progress_label);
         progress_box.append(&progress_bar);
         progress_box.append(&cancel_button);
+        progress_box.append(&ops_button);
         progress_box.set_visible(false);
 
         let find_label = gtk::Label::new(None);
@@ -127,21 +211,38 @@ impl OpsState {
             }
             m
         };
-        item_menu.append_section(
-            None,
-            &section(&[
-                ("Open", "win.open"),
-                ("Open in New Tab", "win.open-in-new-tab"),
-                ("Open in New Window", "win.open-in-new-window"),
-                ("Open With…", "win.open-with"),
-            ]),
-        );
+        // Items that only make sense sometimes hide while disabled.
+        let optional = |items: &[(&str, &str)]| {
+            let m = gio::Menu::new();
+            for (label, action) in items {
+                let item = gio::MenuItem::new(Some(label), Some(action));
+                item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+                m.append_item(&item);
+            }
+            m
+        };
+        let open = section(&[
+            ("Open", "win.open"),
+            ("Open in New Tab", "win.open-in-new-tab"),
+            ("Open in New Window", "win.open-in-new-window"),
+            ("Open With…", "win.open-with"),
+        ]);
+        let open_more = optional(&[
+            ("Open Item Location", "win.open-item-location"),
+            ("Open as Administrator", "win.open-as-admin"),
+        ]);
+        for i in 0..open_more.n_items() {
+            open.append_item(&gio::MenuItem::from_model(&open_more, i));
+        }
+        item_menu.append_section(None, &open);
         item_menu.append_section(
             None,
             &section(&[
                 ("Cut", "win.cut"),
                 ("Copy", "win.copy"),
                 ("Paste", "win.paste"),
+                ("Copy to…", "win.copy-to"),
+                ("Move to…", "win.move-to"),
             ]),
         );
         // Only while the tab is split (hidden while the actions are off).
@@ -157,7 +258,11 @@ impl OpsState {
         item_menu.append_section(None, &other_pane);
         item_menu.append_section(
             None,
-            &section(&[("Rename…", "win.rename"), ("Move to Trash", "win.trash")]),
+            &section(&[
+                ("Rename…", "win.rename"),
+                ("Make Link", "win.make-link"),
+                ("Move to Trash", "win.trash"),
+            ]),
         );
         item_menu.append_section(
             None,
@@ -166,6 +271,15 @@ impl OpsState {
                 ("Extract Here", "win.extract-here"),
             ]),
         );
+        item_menu.append_section(
+            None,
+            &optional(&[
+                ("Set as Wallpaper", "win.set-wallpaper"),
+                ("Mount Disk Image", "win.mount-image"),
+            ]),
+        );
+        let scripts_section = gio::Menu::new();
+        item_menu.append_section(None, &scripts_section);
         item_menu.append_section(
             None,
             &section(&[
@@ -185,13 +299,16 @@ impl OpsState {
         );
         let background_menu = gio::Menu::new();
         background_menu.append_section(None, &section(&[("Paste", "win.paste")]));
+        let templates_menu = gio::Menu::new();
+        let create = section(&[("New Folder", "win.new-folder")]);
+        create.append_submenu(Some("New Document"), &templates_menu);
+        create.append(Some("Copy Path"), Some("win.copy-path"));
+        create.append(Some("Open Terminal Here"), Some("win.open-terminal"));
+        background_menu.append_section(None, &create);
+        background_menu.append_section(None, &scripts_section);
         background_menu.append_section(
             None,
-            &section(&[
-                ("New Folder", "win.new-folder"),
-                ("Copy Path", "win.copy-path"),
-                ("Open Terminal Here", "win.open-terminal"),
-            ]),
+            &optional(&[("Open as Administrator", "win.open-as-admin")]),
         );
         background_menu.append_section(
             None,
@@ -203,6 +320,15 @@ impl OpsState {
 
         let trash_menu = gio::Menu::new();
         trash_menu.append(Some("Empty Trash…"), Some("win.empty-trash"));
+        let trash_item_menu = gio::Menu::new();
+        trash_item_menu.append_section(
+            None,
+            &section(&[
+                ("Restore", "win.restore"),
+                ("Delete Permanently…", "win.delete-permanently"),
+            ]),
+        );
+        trash_item_menu.append_section(None, &section(&[("Empty Trash…", "win.empty-trash")]));
 
         Self {
             status_widgets,
@@ -210,14 +336,20 @@ impl OpsState {
             progress_bar,
             progress_label,
             cancel_button,
+            ops_button,
+            ops_list,
+            poll: RefCell::new(None),
             find_label,
-            running: RefCell::new(None),
+            running: RefCell::default(),
             find_buffer: RefCell::new(String::new()),
             find_time: Cell::new(None),
             actions,
             item_menu,
             background_menu,
             trash_menu,
+            trash_item_menu,
+            templates_menu,
+            scripts_section,
             empty_trash_button,
             selection_scheduled: Cell::new(false),
             rename_open: Cell::new(false),
@@ -238,7 +370,7 @@ pub(super) struct Selected {
 impl ZyftWindow {
     pub(super) fn install_file_actions(self: &Rc<Self>) {
         type Handler = fn(&Rc<ZyftWindow>);
-        let handlers: [(&str, Handler); 25] = [
+        let handlers: [(&str, Handler); 28] = [
             ("cut", |w| w.copy_selection(true)),
             ("copy", |w| w.copy_selection(false)),
             ("paste", Self::paste),
@@ -268,6 +400,9 @@ impl ZyftWindow {
             ("preview", Self::toggle_preview),
             ("copy-to-other-pane", |w| w.send_to_other_pane(false)),
             ("move-to-other-pane", |w| w.send_to_other_pane(true)),
+            ("restore", Self::restore_selected),
+            ("delete-permanently", Self::delete_selected_permanently),
+            ("make-link", Self::make_links),
         ];
         for (name, handler) in handlers {
             let Some(action) = self.ops.action(name) else {
@@ -302,8 +437,8 @@ impl ZyftWindow {
         let weak = Rc::downgrade(self);
         self.ops.cancel_button.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
-                if let Some(ctl) = this.ops.running.borrow().as_ref() {
-                    ctl.cancel.cancel();
+                if let Some(op) = this.ops.running.borrow().first() {
+                    op.ctl.cancel.cancel();
                     this.ops.progress_label.set_text("Cancelling…");
                 }
             }
@@ -371,7 +506,6 @@ impl ZyftWindow {
             .iter()
             .all(|i| model::file_of(i, &location).path().is_some());
         let any = !infos.is_empty();
-        let busy = self.ops.running.borrow().is_some();
         let set = |name: &str, on: bool| {
             if let Some(a) = self.ops.action(name) {
                 a.set_enabled(on);
@@ -383,14 +517,35 @@ impl ZyftWindow {
         set("copy", any);
         set("cut", any && items_local);
         let split = self.other_pane().is_some();
-        set("copy-to-other-pane", split && any && !busy);
-        set("move-to-other-pane", split && any && items_local && !busy);
+        set("copy-to-other-pane", split && any);
+        set("move-to-other-pane", split && any && items_local);
+        let searching = self.model.is_searching();
+        set("make-link", any && local && items_local && !searching);
+        if let Some(a) = self
+            .actions
+            .borrow()
+            .iter()
+            .find(|a| a.name() == "new-document")
+        {
+            a.set_enabled(local && !searching);
+        }
+        self.update_extra_actions(&infos);
+        let in_trash = is_trash_root(&location);
+        set("restore", in_trash && any);
+        set("delete-permanently", in_trash && any);
+        // Batch rename and compress work on names in the current folder:
+        // not for items inside an expanded subfolder.
+        let all_here = infos.iter().all(|i| {
+            model::file_of(i, &location)
+                .parent()
+                .is_some_and(|p| p.equal(&location))
+        });
         set(
             "rename",
             (infos.len() == 1 && items_local)
-                || (infos.len() > 1 && local && !self.model.is_searching()),
+                || (infos.len() > 1 && local && all_here && !self.model.is_searching()),
         );
-        set("trash", any && items_local && !busy);
+        set("trash", any && items_local);
         let starred: Vec<bool> = infos
             .iter()
             .map(|i| places::is_starred(&model::file_of(i, &location).uri()))
@@ -400,20 +555,20 @@ impl ZyftWindow {
         set("bookmark", true);
         set(
             "compress",
-            any && local && !busy && !self.model.is_searching(),
+            any && local && all_here && !self.model.is_searching(),
         );
         set(
             "extract-here",
-            items_local && !busy && Self::selection_is_archives(&infos),
+            items_local && Self::selection_is_archives(&infos),
         );
         set("properties", !is_virtual_location(&location) || any);
         set("bookmark-selected", any && infos.iter().all(model::is_dir));
-        set("paste", local && !busy);
+        set("paste", local);
         set("new-folder", local);
         set("open-terminal", local);
-        set("undo", crate::undo::can(true) && !busy);
-        set("redo", crate::undo::can(false) && !busy);
-        set("empty-trash", !busy);
+        set("undo", crate::undo::can(true));
+        set("redo", crate::undo::can(false));
+        set("empty-trash", true);
         let folders = !infos.is_empty() && infos.iter().all(model::is_dir);
         set("open-in-new-tab", folders);
         set("open-in-new-window", folders);
@@ -461,13 +616,18 @@ impl ZyftWindow {
         glib::timeout_add_local_once(delay, move || {
             let Some(this) = weak.upgrade() else { return };
             let model = &this.model;
-            let busy =
-                model.is_loading() || model.sorted.pending() > 0 || model.filtered.pending() > 0;
+            let busy = model.is_loading()
+                || model.sort_model.pending() > 0
+                || model.filtered.pending() > 0;
             let wanted: HashSet<&OsStr> = names.iter().map(OsString::as_os_str).collect();
             let mut found = Vec::new();
             if !busy {
                 let n = model.sorted.n_items();
                 for i in 0..n {
+                    // Items of the folder itself, not of expanded subfolders.
+                    if model.sorted.row(i).is_some_and(|r| r.depth() > 0) {
+                        continue;
+                    }
                     if let Some(info) = model.sorted.item(i).and_downcast::<gio::FileInfo>() {
                         if wanted.contains(info.name().as_os_str()) {
                             found.push(i);
@@ -808,10 +968,6 @@ impl ZyftWindow {
     }
 
     fn paste(self: &Rc<Self>) {
-        if self.ops.running.borrow().is_some() {
-            self.show_info("Another operation is still running");
-            return;
-        }
         let dest = self.location.borrow().clone();
         if dest.path().is_none() {
             self.show_info("Cannot paste here");
@@ -893,6 +1049,10 @@ impl ZyftWindow {
             }
         }
 
+        // Names a paste still running will create count as taken too, so
+        // two quick pastes never pick the same new name.
+        existing.extend(reserved_in(&dest.uri()));
+
         // Conflicts: copies into the source's own folder get a new name
         // without asking; others ask (with "apply to all").
         let mut resolutions = HashMap::new();
@@ -916,6 +1076,8 @@ impl ZyftWindow {
                 &title_for(&dest),
                 sources[i].is_dir,
                 ask.len() - k - 1,
+                &dest.child(&sources[i].name),
+                &source_files[i],
             )
             .await;
             let Some((resolution, all)) = answer else {
@@ -928,8 +1090,14 @@ impl ZyftWindow {
             }
         }
 
+        // Planned again here: dialogs above may have taken a while.
+        existing.extend(reserved_in(&dest.uri()));
         let planned = ops::plan(&sources, &existing, &resolutions);
         let dest_uri = dest.uri().to_string();
+        let _reserved = Reservation::new(
+            dest_uri.clone(),
+            planned.iter().map(|p| p.dest_name.clone()).collect(),
+        );
         let items: Vec<exec::Item> = planned
             .iter()
             .map(|p| exec::Item {
@@ -986,54 +1154,60 @@ impl ZyftWindow {
         }
     }
 
-    /// Runs `work` in a worker thread with a progress bar and Cancel button
-    /// in the status bar. Returns `None` if the worker panicked (reported).
+    /// Runs `work` in a worker thread with progress and Cancel in the
+    /// status bar. Several can run at once. Returns `None` if the worker
+    /// panicked (reported).
     pub(super) async fn run_operation<R: Send + 'static>(
         self: &Rc<Self>,
         label: &str,
         work: impl FnOnce(Arc<Control>) -> R + Send + 'static,
     ) -> Option<R> {
         let ctl = Arc::new(Control::new());
-        self.ops.running.replace(Some(ctl.clone()));
-        self.update_item_actions();
         let started = Instant::now();
 
-        // Progress polling while the worker runs.
-        let poll = {
-            let (weak, ctl, label) = (Rc::downgrade(self), ctl.clone(), label.to_owned());
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                let Some(this) = weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                if started.elapsed() < PROGRESS_DELAY {
-                    return glib::ControlFlow::Continue;
-                }
-                let p = ctl.progress.lock().map(|p| p.clone()).unwrap_or_default();
-                this.ops.progress_bar.set_fraction(p.fraction());
-                if !ctl.cancel.is_cancelled() {
-                    let text = if p.total_entries > 1 {
-                        format!("{} / {}", p.done_entries, p.total_entries)
-                    } else {
-                        label.clone()
-                    };
-                    this.ops.progress_label.set_text(&text);
-                    let tip = format!("{label}\n{}", p.current);
-                    this.ops.progress_box.set_tooltip_text(Some(&tip));
-                }
-                if !this.ops.progress_box.is_visible() {
-                    this.notice.set_text("");
-                }
-                this.ops.progress_box.set_visible(true);
-                glib::ControlFlow::Continue
-            })
-        };
+        // Its row in the operations list (shown with 2+ operations).
+        let text = gtk::Label::builder()
+            .label(label)
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::Middle)
+            .max_width_chars(40)
+            .build();
+        let bar = gtk::ProgressBar::builder().width_request(220).build();
+        let stop = gtk::Button::from_icon_name("process-stop-symbolic");
+        stop.set_tooltip_text(Some("Cancel"));
+        stop.add_css_class("flat");
+        stop.set_valign(gtk::Align::Center);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        column.append(&text);
+        column.append(&bar);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&column);
+        row.append(&stop);
+        let (c, t) = (ctl.clone(), text.clone());
+        stop.connect_clicked(move |_| {
+            c.cancel.cancel();
+            t.set_text("Cancelling…");
+        });
+        self.ops.ops_list.append(&row);
+        self.ops.running.borrow_mut().push(Running {
+            ctl: ctl.clone(),
+            label: label.to_owned(),
+            started,
+            row: row.clone(),
+            bar,
+            text,
+        });
+        self.update_item_actions();
+        self.start_progress_poll();
 
         let worker_ctl = ctl.clone();
         let result = gio::spawn_blocking(move || work(worker_ctl)).await;
-        poll.remove();
-        self.ops.running.replace(None);
-        self.ops.progress_box.set_visible(false);
-        self.ops.progress_bar.set_fraction(0.0);
+        self.ops
+            .running
+            .borrow_mut()
+            .retain(|op| !Arc::ptr_eq(&op.ctl, &ctl));
+        self.ops.ops_list.remove(&row);
+        self.show_progress();
         self.update_item_actions();
         tracing::info!(
             op = label,
@@ -1049,25 +1223,226 @@ impl ZyftWindow {
         }
     }
 
+    /// One timer per window refreshes the progress while anything runs.
+    fn start_progress_poll(self: &Rc<Self>) {
+        if self.ops.poll.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local(Duration::from_millis(100), move || {
+            let Some(this) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if this.ops.running.borrow().is_empty() {
+                this.ops.poll.take();
+                return glib::ControlFlow::Break;
+            }
+            this.show_progress();
+            glib::ControlFlow::Continue
+        });
+        self.ops.poll.replace(Some(id));
+    }
+
+    /// Status bar progress: one operation as before (label, bar, Cancel);
+    /// several as "N operations" with their combined progress and a button
+    /// listing each. Shown only once something has run for a moment.
+    fn show_progress(&self) {
+        let running = self.ops.running.borrow();
+        let visible: Vec<&Running> = running
+            .iter()
+            .filter(|op| op.started.elapsed() >= PROGRESS_DELAY)
+            .collect();
+        if visible.is_empty() {
+            self.ops.progress_box.set_visible(false);
+            self.ops.progress_bar.set_fraction(0.0);
+            self.ops.ops_button.popdown();
+            return;
+        }
+        let mut total = 0.0;
+        for op in running.iter() {
+            let p = op
+                .ctl
+                .progress
+                .lock()
+                .map(|p| p.clone())
+                .unwrap_or_default();
+            op.bar.set_fraction(p.fraction());
+            if !op.ctl.cancel.is_cancelled() {
+                op.text.set_text(&if p.total_entries > 1 {
+                    format!("{} ({} / {})", op.label, p.done_entries, p.total_entries)
+                } else {
+                    op.label.clone()
+                });
+                op.row.set_tooltip_text(Some(&p.current));
+            }
+            total += p.fraction();
+        }
+        self.ops
+            .progress_bar
+            .set_fraction(total / running.len() as f64);
+        let single = running.len() == 1;
+        self.ops.cancel_button.set_visible(single);
+        self.ops.ops_button.set_visible(!single);
+        if single {
+            let op = &running[0];
+            if !op.ctl.cancel.is_cancelled() {
+                let p = op
+                    .ctl
+                    .progress
+                    .lock()
+                    .map(|p| p.clone())
+                    .unwrap_or_default();
+                let text = if p.total_entries > 1 {
+                    format!("{} / {}", p.done_entries, p.total_entries)
+                } else {
+                    op.label.clone()
+                };
+                self.ops.progress_label.set_text(&text);
+                self.ops
+                    .progress_box
+                    .set_tooltip_text(Some(&format!("{}\n{}", op.label, p.current)));
+            }
+        } else {
+            self.ops
+                .progress_label
+                .set_text(&format!("{} operations", running.len()));
+            self.ops.progress_box.set_tooltip_text(None);
+        }
+        if !self.ops.progress_box.is_visible() {
+            self.notice.set_text("");
+        }
+        self.ops.progress_box.set_visible(true);
+    }
+
     // ---------------------------------------------------------------------
     // Trash
 
     fn trash_selected(self: &Rc<Self>) {
-        if self.ops.running.borrow().is_some() {
-            self.show_info("Another operation is still running");
+        // In the Trash, Delete means delete for good (after asking).
+        if is_trash_root(&self.location.borrow()) {
+            self.delete_selected_permanently();
             return;
         }
         let selected = self.selected();
         self.trash_files(selected.files);
     }
 
+    /// The selected items of the Trash view, with what identifies each one
+    /// in the trash folders (asked from gvfsd-trash, a few at a time).
+    async fn selected_trashed(&self) -> (Vec<trash::Trashed>, Vec<String>) {
+        let mut items = Vec::new();
+        let mut errors = Vec::new();
+        for file in self.selected().files {
+            match file
+                .query_info_future(
+                    "trash::orig-path,trash::deletion-date,standard::display-name",
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    glib::Priority::DEFAULT,
+                )
+                .await
+            {
+                Ok(info) => match info.attribute_byte_string("trash::orig-path") {
+                    Some(orig) => items.push(trash::Trashed {
+                        orig: std::path::PathBuf::from(orig.as_str()),
+                        date: info
+                            .attribute_string("trash::deletion-date")
+                            .map(|d| d.to_string()),
+                    }),
+                    None => errors.push(format!(
+                        "“{}”: its original location is unknown",
+                        info.display_name()
+                    )),
+                },
+                Err(e) => errors.push(format!("“{}”: {}", file.parse_name(), e.message())),
+            }
+        }
+        (items, errors)
+    }
+
+    /// Restore (Trash view): puts the selected items back where they were.
+    fn restore_selected(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Some(this) = weak.upgrade() else { return };
+            let (items, mut errors) = this.selected_trashed().await;
+            if !items.is_empty() {
+                let Some(report) = this
+                    .run_operation("Restoring from the trash", move |_| {
+                        trash::restore_items(&items)
+                    })
+                    .await
+                else {
+                    return;
+                };
+                errors.extend(report.errors);
+                let n = report.restored.len();
+                crate::undo::record(crate::undo::Op::Restored(report.restored));
+                if n > 0 {
+                    this.show_info(&format!(
+                        "Restored {n} item{} (Ctrl+Z to undo)",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+            this.refresh();
+            if !errors.is_empty() {
+                dialogs::show_errors(
+                    this.window.upcast_ref(),
+                    "Some items were not restored",
+                    &errors,
+                );
+            }
+        });
+    }
+
+    /// Delete Permanently… (Trash view, or Delete there), after asking.
+    fn delete_selected_permanently(self: &Rc<Self>) {
+        let n = self.selected_infos().len();
+        if n == 0 {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Some(this) = weak.upgrade() else { return };
+            let body = format!(
+                "{n} item{} will be permanently deleted. This cannot be undone.",
+                if n == 1 { "" } else { "s" }
+            );
+            let parent = this.window.clone().upcast::<gtk::Window>();
+            if !dialogs::confirm(&parent, "Delete permanently?", &body, "Delete").await {
+                return;
+            }
+            let (items, mut errors) = this.selected_trashed().await;
+            if !items.is_empty() {
+                let Some(report) = this
+                    .run_operation("Deleting from the trash", move |ctl| {
+                        trash::delete_items(&items, &ctl)
+                    })
+                    .await
+                else {
+                    return;
+                };
+                errors.extend(report.errors);
+                this.show_info(&format!(
+                    "Deleted {} item{}",
+                    report.deleted,
+                    if report.deleted == 1 { "" } else { "s" }
+                ));
+            }
+            this.refresh();
+            if !errors.is_empty() {
+                dialogs::show_errors(
+                    this.window.upcast_ref(),
+                    "Some items were not deleted",
+                    &errors,
+                );
+            }
+        });
+    }
+
     /// Moves `files` to the trash (Delete, or a drop on the Trash place).
     pub(super) fn trash_files(self: &Rc<Self>, files: Vec<gio::File>) {
         if files.is_empty() {
-            return;
-        }
-        if self.ops.running.borrow().is_some() {
-            self.show_info("Another operation is still running");
             return;
         }
         let uris: Vec<String> = files.iter().map(|f| f.uri().to_string()).collect();
@@ -1184,10 +1559,6 @@ impl ZyftWindow {
     /// Asks, then permanently deletes everything in the trash. The only
     /// permanent delete in ZYFT, and only ever of what is already trashed.
     fn empty_trash(self: &Rc<Self>) {
-        if self.ops.running.borrow().is_some() {
-            self.show_info("Another operation is still running");
-            return;
-        }
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(count) = gio::spawn_blocking(trash::count).await else {
@@ -1288,13 +1659,20 @@ impl ZyftWindow {
                 if !self.model.selection.is_selected(pos) {
                     self.model.selection.select_item(pos, true);
                 }
-                &self.context_menu
+                if is_trash_root(&self.location.borrow()) {
+                    &self.trash_item_menu
+                } else {
+                    self.refresh_scripts_menu();
+                    &self.context_menu
+                }
             }
             None => {
                 self.model.selection.unselect_all();
                 if is_trash_root(&self.location.borrow()) {
                     &self.trash_menu
                 } else {
+                    self.refresh_templates_menu();
+                    self.refresh_scripts_menu();
                     &self.folder_menu
                 }
             }

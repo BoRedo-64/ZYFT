@@ -84,6 +84,7 @@ fn main() -> glib::ExitCode {
             gio::SimpleAction::new_stateful("show-hidden", None, &config.show_hidden.to_variant());
         app.add_action(&show_hidden);
         config::set_view_prefs(config.view_prefs());
+        config::set_columns(config.columns.clone().unwrap_or_default());
         START_DIR.with(|d| d.replace(config.start_dir));
         app.set_accels_for_action("win.toggle-hidden", &["<Control>h"]);
 
@@ -121,6 +122,7 @@ fn main() -> glib::ExitCode {
         );
         app.set_accels_for_action("win.new-window", &["<Control>n"]);
         app.set_accels_for_action("win.split-view", &["F3"]);
+        app.set_accels_for_action("win.select-pattern", &["<Control>s"]);
         for n in 1..=9 {
             app.set_accels_for_action(&format!("win.goto-tab({n})"), &[&format!("<Alt>{n}")]);
         }

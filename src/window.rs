@@ -19,11 +19,14 @@ use crate::view::model::{self, FileModel};
 
 mod archives;
 mod batch_rename;
+mod create;
 mod dnd;
+mod extras;
 mod fileops;
 mod network;
 mod preview;
 mod search;
+mod select;
 mod tabs;
 mod undo;
 
@@ -126,6 +129,7 @@ pub struct ZyftWindow {
     /// Right click on empty space: folder actions only.
     folder_menu: gtk::PopoverMenu,
     trash_menu: gtk::PopoverMenu,
+    trash_item_menu: gtk::PopoverMenu,
     settle_scheduled: Cell<bool>,
     /// Handler on the app-wide `show-hidden` action, removed on destroy.
     show_hidden_handler: RefCell<Option<glib::SignalHandlerId>>,
@@ -230,8 +234,8 @@ impl ZyftWindow {
         if let Some(monitor) = self.monitor.take() {
             monitor.cancel();
         }
-        if let Some(ctl) = self.ops.running.borrow().as_ref() {
-            ctl.cancel.cancel();
+        for op in self.ops.running.borrow().iter() {
+            op.ctl.cancel.cancel();
         }
         self.close_search();
         if let Some(p) = self.preview.take() {
@@ -372,6 +376,7 @@ impl ZyftWindow {
         let context_menu = make_menu(&ops.item_menu);
         let folder_menu = make_menu(&ops.background_menu);
         let trash_menu = make_menu(&ops.trash_menu);
+        let trash_item_menu = make_menu(&ops.trash_item_menu);
         let back_action = gio::SimpleAction::new("back", None);
         let forward_action = gio::SimpleAction::new("forward", None);
 
@@ -414,6 +419,7 @@ impl ZyftWindow {
             context_menu,
             folder_menu,
             trash_menu,
+            trash_item_menu,
             settle_scheduled: Cell::new(false),
             show_hidden_handler: RefCell::new(None),
             ops,
@@ -433,7 +439,8 @@ impl ZyftWindow {
         let update = {
             let item_count = item_count.clone();
             let loader = model.loader.clone();
-            let sorted = model.sorted.clone();
+            // Items of the folder itself, not of expanded subfolders.
+            let sorted = model.sort_model.clone();
             move || {
                 let text = model::item_count_text(sorted.n_items());
                 if loader.is_loading() {
@@ -847,9 +854,17 @@ impl ZyftWindow {
         self.install_network();
         self.install_undo();
         self.install_preview();
+        self.install_create_actions();
+        self.install_select_actions();
+        self.install_extra_actions();
 
         // Closing a right-click menu must leave focus in the view.
-        for menu in [&self.context_menu, &self.folder_menu, &self.trash_menu] {
+        for menu in [
+            &self.context_menu,
+            &self.folder_menu,
+            &self.trash_menu,
+            &self.trash_item_menu,
+        ] {
             let weak = Rc::downgrade(self);
             menu.connect_closed(move |_| {
                 let weak = weak.clone();
@@ -898,6 +913,58 @@ impl ZyftWindow {
             list_keys
         });
 
+        // List view: Right expands the folder at the cursor, Left
+        // collapses it or goes to its parent folder's row.
+        self.model
+            .set_expandable(self.list.mode() == ViewMode::List);
+        let weak = Rc::downgrade(self);
+        self.list.add_view_controller(move || {
+            let keys = gtk::EventControllerKey::new();
+            let weak = weak.clone();
+            keys.connect_key_pressed(move |_, key, _, state| {
+                let Some(this) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let plain = !state.intersects(
+                    gdk::ModifierType::CONTROL_MASK
+                        | gdk::ModifierType::SHIFT_MASK
+                        | gdk::ModifierType::ALT_MASK,
+                );
+                if !plain || this.list.mode() != ViewMode::List {
+                    return glib::Propagation::Proceed;
+                }
+                let right = key == gdk::Key::Right || key == gdk::Key::KP_Right;
+                let left = key == gdk::Key::Left || key == gdk::Key::KP_Left;
+                if !right && !left {
+                    return glib::Propagation::Proceed;
+                }
+                let focus = GtkWindowExt::focus(&this.window);
+                let Some(row) = this
+                    .list
+                    .cursor_position(focus)
+                    .and_then(|pos| this.model.sorted.row(pos))
+                else {
+                    return glib::Propagation::Proceed;
+                };
+                if right && row.is_expandable() && !row.is_expanded() {
+                    row.set_expanded(true);
+                } else if left && row.is_expanded() {
+                    row.set_expanded(false);
+                } else if left {
+                    if let Some(parent) = row.parent() {
+                        this.list.scroll_to(
+                            parent.position(),
+                            gtk::ListScrollFlags::FOCUS | gtk::ListScrollFlags::SELECT,
+                        );
+                    }
+                } else {
+                    return glib::Propagation::Proceed;
+                }
+                glib::Propagation::Stop
+            });
+            keys
+        });
+
         // Put the cursor on a row once the listing has fully loaded and sorted.
         let weak = Rc::downgrade(self);
         let settle = move || {
@@ -909,7 +976,9 @@ impl ZyftWindow {
         self.model.loader.connect_loading_notify(move |_| s());
         let s = settle.clone();
         self.model.filtered.connect_pending_notify(move |_| s());
-        self.model.sorted.connect_pending_notify(move |_| settle());
+        self.model
+            .sort_model
+            .connect_pending_notify(move |_| settle());
 
         // Hidden files: Ctrl+H flips the app-wide action (all windows follow)
         // and saves the setting.
@@ -1064,6 +1133,32 @@ impl ZyftWindow {
     /// Goes to `location` as a new history entry. Does no I/O.
     /// List / Icons, zoom and sorting.
     fn install_view_actions(self: &Rc<Self>) {
+        // ☰ > Visible Columns: one check action per optional column.
+        let shown = config::columns();
+        for (key, _, _) in crate::view::list::OPTIONAL_COLUMNS {
+            let on = shown.iter().any(|c| c == key);
+            self.list.set_column_visible(key, on);
+            let action =
+                gio::SimpleAction::new_stateful(&format!("column-{key}"), None, &on.to_variant());
+            let weak = Rc::downgrade(self);
+            action.connect_activate(move |action, _| {
+                let Some(this) = weak.upgrade() else { return };
+                let on = !action
+                    .state()
+                    .and_then(|s| s.get::<bool>())
+                    .unwrap_or(false);
+                action.set_state(&on.to_variant());
+                this.list.set_column_visible(key, on);
+                let mut cols = config::columns();
+                cols.retain(|c| c != key);
+                if on {
+                    cols.push((*key).to_owned());
+                }
+                let sink = this.error_sink();
+                config::save_columns(cols, move |msg| sink(msg));
+            });
+            self.add_action(&action);
+        }
         let mode = gio::SimpleAction::new_stateful(
             "view-mode",
             Some(glib::VariantTy::STRING),
@@ -1187,6 +1282,9 @@ impl ZyftWindow {
         if self.list.mode() == mode {
             return;
         }
+        // The icon view shows the folder itself only: collapse first, so
+        // the positions saved below stay right.
+        self.model.set_expandable(mode == ViewMode::List);
         let had_focus = self.list_has_focus();
         let selection = self.model.selection.selection();
         let cursor = self
@@ -1460,7 +1558,7 @@ impl ZyftWindow {
 
     fn apply_pending_focus(&self) {
         let model = &self.model;
-        if model.is_loading() || model.filtered.pending() > 0 || model.sorted.pending() > 0 {
+        if model.is_loading() || model.filtered.pending() > 0 || model.sort_model.pending() > 0 {
             return;
         }
         let Some(pending) = self.pending_focus.take() else {
@@ -1473,11 +1571,12 @@ impl ZyftWindow {
         }
         let find = |name: &std::ffi::OsStr| {
             (0..n).find(|&i| {
-                model
-                    .sorted
-                    .item(i)
-                    .and_downcast::<gio::FileInfo>()
-                    .is_some_and(|info| info.name().as_os_str() == name)
+                model.sorted.row(i).is_none_or(|r| r.depth() == 0)
+                    && model
+                        .sorted
+                        .item(i)
+                        .and_downcast::<gio::FileInfo>()
+                        .is_some_and(|info| info.name().as_os_str() == name)
             })
         };
         let focus = if self.refocus_list.take() || self.list_has_focus() {
@@ -1723,6 +1822,7 @@ fn view_controls() -> gtk::Box {
     let edit = gio::Menu::new();
     edit.append(Some("Undo"), Some("win.undo"));
     edit.append(Some("Redo"), Some("win.redo"));
+    edit.append(Some("Select Items Matching…"), Some("win.select-pattern"));
     menu.append_section(None, &edit);
     let panes = gio::Menu::new();
     panes.append(Some("Split View"), Some("win.split-view"));
@@ -1733,11 +1833,23 @@ fn view_controls() -> gtk::Box {
     zoom.append(Some("Reset Zoom"), Some("win.zoom-reset"));
     menu.append_section(None, &zoom);
     let sort = gio::Menu::new();
-    for (label, key) in [("Name", "name"), ("Size", "size"), ("Modified", "modified")] {
+    for (label, key) in [
+        ("Name", "name"),
+        ("Size", "size"),
+        ("Type", "type"),
+        ("Modified", "modified"),
+    ] {
         sort.append(Some(label), Some(&format!("win.sort-by::{key}")));
     }
     sort.append(Some("Reverse Order"), Some("win.sort-descending"));
     menu.append_section(Some("Sort By"), &sort);
+    let columns = gio::Menu::new();
+    for (key, title, _) in crate::view::list::OPTIONAL_COLUMNS {
+        columns.append(Some(title), Some(&format!("win.column-{key}")));
+    }
+    let more_columns = gio::Menu::new();
+    more_columns.append_submenu(Some("Visible Columns"), &columns);
+    menu.append_section(None, &more_columns);
     let more = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .tooltip_text("View options")

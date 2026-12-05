@@ -91,10 +91,6 @@ impl ZyftWindow {
             self.show_info("Cannot drop here");
             return;
         }
-        if self.ops.running.borrow().is_some() {
-            self.show_info("Another operation is still running");
-            return;
-        }
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let cut = match forced_cut {

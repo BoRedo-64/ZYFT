@@ -61,6 +61,8 @@ opens the window.
 | Middle click on a folder        | Open it in a new tab                      |
 | Ctrl+N                          | New window                                |
 | F3                              | Split view: two panes side by side        |
+| Ctrl+S                          | Select items matching a pattern           |
+| Right / Left (list view)        | Expand / collapse the folder at the cursor|
 | Ctrl+D                          | Bookmark the folder (again: remove)       |
 | Ctrl+I / Alt+Return             | Properties (selection, else the folder)   |
 | F2 with several selected        | Batch rename (template or find/replace)   |
@@ -138,6 +140,54 @@ Network: Ctrl+L and type `sftp://user@host/path`, `smb://server/share`,
 and opens it. Bookmark it with Ctrl+D. The Network place lists shares found
 on the local network.
 
+Folders in the list view have an arrow that shows their contents in
+place (click it, or Right / Left on the keyboard). Expanded items can be
+opened, copied, renamed, trashed and dragged like any other. Switching to
+the icon view or searching collapses them.
+
+The ☰ menu has Visible Columns (Type, Owner, Group, Permissions, Accessed,
+Created, besides Name, Size and Modified) and Sort By Type. "Select Items
+Matching…" (Ctrl+S) selects names matching `*.jpg`, `IMG_??.png`, several
+patterns separated by `;`, or plain text (contained in the name), with a
+live count.
+
+The Trash view's context menu has Restore (back to the original folder;
+undoable), Delete Permanently… and Empty Trash…, both after a
+confirmation. Delete in the Trash view also asks before deleting for good.
+
+Right click on empty space > New Document makes an empty document or a
+copy of a file from `~/Templates` (XDG templates folder; subfolders one
+level deep become submenus) and starts renaming it. Make Link (right click
+on an item) makes "Link to NAME" symlinks in the current folder. Both are
+undoable and never overwrite.
+
+Search has filters: when modified (today, this week, month, year), what
+kind (folders, documents, images, audio, video, archives, text), and
+"Contents" to also match text inside text files (up to 8 MB each). With
+filters set and no words, it lists everything that passes them.
+
+Several operations can run at once (each window and tab): the status bar
+shows one with its progress and Cancel, or "N operations" with their
+combined progress and a button listing each with its own Cancel. Two
+pastes into the same folder never pick the same "(2)" name.
+
+Other context menu items, shown when they apply: Copy to… / Move to… (pick
+a folder), Open Item Location (for search, Recent and Starred results),
+Set as Wallpaper (images, through `omarchy-theme-bg-set`), Mount Disk Image
+(`.iso`/`.img`, with `gnome-disk-image-mounter` or `udisksctl`), Open as
+Administrator (folders, through gvfs `admin://`; asks for your password)
+and Scripts: executable files in `~/.local/share/zyft/scripts` or
+`~/.local/share/nautilus/scripts` get the selection as arguments and the
+`NAUTILUS_SCRIPT_*` variables, like Nautilus scripts.
+
+Properties of your own folder has "Change Permissions for Enclosed
+Files…": set the access of every file and every folder inside at once
+(execute bits of programs are kept; links are skipped; it stays on the
+folder's filesystem).
+
+Name clashes (Replace / Skip / Keep Both) show both items side by side:
+thumbnail, size and date of the existing and the incoming one.
+
 The context menu also has Open With… and Open Terminal Here (`$TERMINAL`,
 else `xdg-terminal-exec`, else `alacritty`, started in the current folder).
 
@@ -171,7 +221,11 @@ start_dir = "~/Documents"      # folder for `zyft` without PATH
 view = "list"                  # "list" or "grid" (icons); saved on change
 list_zoom = 0                  # 0..4, saved on change
 grid_zoom = 1                  # 0..4, saved on change
+columns = "type,owner"         # extra list columns; ☰ > Visible Columns
 ```
+
+Extra columns: `type`, `owner`, `group`, `permissions`, `accessed`,
+`created`.
 
 ZYFT rewrites only the lines it changes, so comments and other keys stay.
 The file is read once at startup; with `zyft --daemon` running, restart the
@@ -278,9 +332,14 @@ PSS from `/proc/<pid>/smaps_rollup`, CPU over 10 s of idling:
   (`/usr/share/thumbnailers`: glycin for images, ffmpegthumbnailer for
   video, papers for PDF...) and the shared `~/.cache/thumbnails` cache, for
   local files only. In the list they show from the third zoom step up.
-- Search matches names (all words, case and accents ignored), not file
-  contents; it stays on the folder's filesystem, skips hidden folders unless
-  hidden files are shown, and stops at 5,000 results.
+- Search matches names (all words, case and accents ignored), and with
+  "Contents" the text of text files only (not PDFs or office documents;
+  there is no index like GNOME's Tracker, so content search reads files).
+  It stays on the folder's filesystem, skips hidden folders unless hidden
+  files are shown, and stops at 5,000 results.
+- Batch rename and Compress work on items of the folder itself, not on
+  items inside an expanded subfolder (they are greyed out then). The icon
+  view does not expand folders.
 - Bookmarks, starred files and drives load after the first frame, so the
   sidebar fills in a moment after the window shows.
 - Starred files are tracked by URI: a starred file that is moved or renamed
@@ -299,8 +358,10 @@ PSS from `/proc/<pid>/smaps_rollup`, CPU over 10 s of idling:
   reports the error and keeps the files.
 - Split view is two panes, not two independent sidebars: the sidebar
   belongs to the left pane, and clicking a place opens it there.
-- One file operation at a time per window; paste always goes into the
-  folder being shown (not into a selected folder).
+- Paste always goes into the folder being shown (not into a selected
+  folder); use Copy to… / Move to… or drag onto a folder for that.
+- Set as Wallpaper needs Omarchy's `omarchy-theme-bg-set`; the item is
+  hidden elsewhere. Not in ZYFT: Send by email and GNOME-only extensions.
 - Copy progress counts files and bytes; a move within one filesystem is a
   single rename and shows no per-file progress.
 - Type to find matches the start of names only, in the current folder.

@@ -301,8 +301,67 @@ pub fn parse_trashinfo(text: &str) -> Option<(Vec<u8>, String)> {
     path.filter(|p| !p.is_empty()).map(|p| (p, date))
 }
 
+/// Select Items Matching: `*` (any run), `?` (one character), anything
+/// else literal, case-insensitive; several patterns separated by `;`
+/// match if any does. A pattern without `*` or `?` matches as "contains"
+/// (typing `jpg` finds `photo.JPG`).
+pub fn pattern_matches(patterns: &str, name: &str) -> bool {
+    let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    patterns
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|p| {
+            let mut pat: Vec<char> = p.chars().flat_map(char::to_lowercase).collect();
+            if !pat.iter().any(|c| *c == '*' || *c == '?') {
+                pat.insert(0, '*');
+                pat.push('*');
+            }
+            glob(&pat, &name)
+        })
+}
+
+/// Iterative wildcard match with one backtrack point (linear-ish, no
+/// recursion blow-up on many `*`).
+fn glob(pat: &[char], s: &[char]) -> bool {
+    let (mut p, mut i) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while i < s.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == s[i]) {
+            p += 1;
+            i += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star = Some((p, i));
+            p += 1;
+        } else if let Some((sp, si)) = star {
+            p = sp + 1;
+            i = si + 1;
+            star = Some((sp, si + 1));
+        } else {
+            return false;
+        }
+    }
+    pat[p..].iter().all(|c| *c == '*')
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_patterns() {
+        use super::pattern_matches as m;
+        assert!(m("*.jpg", "Photo.JPG"));
+        assert!(!m("*.jpg", "photo.jpeg"));
+        assert!(m("img_??.png", "IMG_01.png"));
+        assert!(!m("img_??.png", "IMG_001.png"));
+        assert!(m("*.png; *.jpg", "a.jpg"));
+        assert!(m("report", "Final Report 2.pdf"));
+        assert!(m("a*b*c", "aXXbYYc"));
+        assert!(!m("a*b*c", "aXXbYY"));
+        assert!(!m("", "anything"));
+        assert!(m("*", ""));
+        assert!(m("é*", "École"));
+    }
+
     use super::*;
 
     fn os(s: &str) -> OsString {

@@ -2,7 +2,7 @@
 //! Nautilus-style permission levels (no GTK).
 
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -142,19 +142,156 @@ pub fn with_executable(mode: u32, on: bool) -> u32 {
 
 /// `rwxr-xr-x` style text for the permission bits of `mode`.
 pub fn mode_string(mode: u32) -> String {
-    let mut s = String::with_capacity(9);
-    for shift in [6, 3, 0] {
-        let b = (mode >> shift) & 7;
-        s.push(if b & 4 != 0 { 'r' } else { '-' });
-        s.push(if b & 2 != 0 { 'w' } else { '-' });
-        s.push(if b & 1 != 0 { 'x' } else { '-' });
+    long_mode_string(mode).split_off(1)
+}
+
+/// `ls -l` style permissions: type letter then rwx triples, with
+/// setuid/setgid/sticky shown as s/S and t/T.
+pub fn long_mode_string(mode: u32) -> String {
+    let kind = match mode & 0o170000 {
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o020000 => 'c',
+        0o060000 => 'b',
+        0o010000 => 'p',
+        0o140000 => 's',
+        _ => '-',
+    };
+    let mut out = String::with_capacity(10);
+    out.push(kind);
+    let special = [(0o4000, 's', 'S'), (0o2000, 's', 'S'), (0o1000, 't', 'T')];
+    for (i, shift) in [6u32, 3, 0].into_iter().enumerate() {
+        let bits = (mode >> shift) & 7;
+        out.push(if bits & 4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 2 != 0 { 'w' } else { '-' });
+        let (flag, on, off) = special[i];
+        out.push(match (mode & flag != 0, bits & 1 != 0) {
+            (true, true) => on,
+            (true, false) => off,
+            (false, true) => 'x',
+            (false, false) => '-',
+        });
     }
-    s
+    out
+}
+
+/// Access levels for "Change Permissions for Enclosed Files": per kind,
+/// [owner, group, others] as indexes into FILE_LEVELS / DIR_LEVELS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeLevels {
+    pub files: [usize; 3],
+    pub dirs: [usize; 3],
+}
+
+const WHO: [Who; 3] = [Who::Owner, Who::Group, Who::Others];
+
+impl TreeLevels {
+    /// Levels matching a folder's own mode: folders get the folder's
+    /// levels, files the nearest file level (list/access -> read-only).
+    pub fn from_dir_mode(mode: u32) -> Self {
+        let dirs = WHO.map(|w| access_level(mode, w, true).unwrap_or(2));
+        let files = dirs.map(|d| match d {
+            0 => 0,
+            3 => 2,
+            _ => 1,
+        });
+        Self { files, dirs }
+    }
+
+    /// `mode` with these levels for its kind (file execute bits kept).
+    pub fn apply(&self, mode: u32, is_dir: bool) -> u32 {
+        let levels = if is_dir { self.dirs } else { self.files };
+        WHO.iter().zip(levels).fold(mode, |m, (&who, level)| {
+            with_access_level(m, who, is_dir, level)
+        })
+    }
+}
+
+/// Result of changing permissions in a tree.
+#[derive(Debug, Default)]
+pub struct TreeChmod {
+    pub changed: u64,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+}
+
+/// Sets `levels` on everything inside `root` (not `root` itself). Never
+/// follows symlinks (they are skipped) and stays on `root`'s filesystem.
+/// Blocking; run in a worker thread.
+pub fn apply_tree_levels(root: &Path, levels: &TreeLevels, cancel: &AtomicBool) -> TreeChmod {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = TreeChmod::default();
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        out.errors.push(format!("Cannot read “{}”", root.display()));
+        return out;
+    };
+    let dev = root_meta.dev();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = match std::fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(e) => {
+                out.errors.push(format!("“{}”: {e}", dir.display()));
+                continue;
+            }
+        };
+        for entry in read.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                out.cancelled = true;
+                return out;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || meta.dev() != dev {
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            let old = meta.mode();
+            let new = levels.apply(old, is_dir);
+            if new != old {
+                match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(new & 0o7777))
+                {
+                    Ok(()) => out.changed += 1,
+                    Err(e) if out.errors.len() < 50 => {
+                        out.errors.push(format!("“{}”: {e}", path.display()));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if is_dir {
+                stack.push(path);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_strings() {
+        use super::long_mode_string as mode_string;
+        assert_eq!(mode_string(0o100644), "-rw-r--r--");
+        assert_eq!(mode_string(0o040755), "drwxr-xr-x");
+        assert_eq!(mode_string(0o120777), "lrwxrwxrwx");
+        assert_eq!(mode_string(0o104755), "-rwsr-xr-x");
+        assert_eq!(mode_string(0o041777), "drwxrwxrwt");
+        assert_eq!(mode_string(0o102640), "-rw-r-S---");
+    }
+
+    #[test]
+    fn tree_levels() {
+        let l = TreeLevels::from_dir_mode(0o40750);
+        assert_eq!(l.dirs, [3, 2, 0]);
+        assert_eq!(l.files, [2, 1, 0]);
+        assert_eq!(l.apply(0o100666, false), 0o100640);
+        assert_eq!(l.apply(0o100777, false), 0o100751); // execute kept
+        assert_eq!(l.apply(0o40777, true), 0o40750);
+    }
 
     #[test]
     fn levels_round_trip() {

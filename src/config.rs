@@ -24,6 +24,8 @@ pub struct Config {
     /// Zoom levels 0..=4 of each view.
     pub list_zoom: Option<u8>,
     pub grid_zoom: Option<u8>,
+    /// Optional list columns shown: `columns = "type,owner"`.
+    pub columns: Option<Vec<String>>,
 }
 
 /// View settings new windows start with: the config's, then whatever was
@@ -43,6 +45,26 @@ thread_local! {
             grid_zoom: DEFAULT_GRID_ZOOM,
         })
     };
+}
+
+thread_local! {
+    static COLUMNS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Optional list columns new views show.
+pub fn columns() -> Vec<String> {
+    COLUMNS.with(|c| c.borrow().clone())
+}
+
+pub fn set_columns(columns: Vec<String>) {
+    COLUMNS.with(|c| *c.borrow_mut() = columns);
+}
+
+/// Saves the shown optional columns (and uses them for new views).
+pub fn save_columns(columns: Vec<String>, on_error: impl Fn(String) + 'static) {
+    let value = format!("\"{}\"", columns.join(","));
+    set_columns(columns);
+    schedule_save("columns", value, on_error);
 }
 
 pub fn view_prefs() -> ViewPrefs {
@@ -178,6 +200,26 @@ fn parse_with_home(text: &str, home: &std::path::Path) -> (Config, Vec<String>) 
                 }
                 _ => warnings.push(format!(
                     "line {}: view must be \"list\" or \"grid\", got {raw}",
+                    n + 1
+                )),
+            },
+            "columns" => match parse_value(raw) {
+                Value::Str(s) => {
+                    let mut cols = Vec::new();
+                    for c in s.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                        if crate::view::list::OPTIONAL_COLUMNS
+                            .iter()
+                            .any(|(k, _, _)| *k == c)
+                        {
+                            cols.push(c.to_owned());
+                        } else {
+                            warnings.push(format!("line {}: unknown column {c}", n + 1));
+                        }
+                    }
+                    config.columns = Some(cols);
+                }
+                _ => warnings.push(format!(
+                    "line {}: columns must be a quoted list like \"type,owner\", got {raw}",
                     n + 1
                 )),
             },
@@ -361,6 +403,17 @@ mod tests {
             (c.view, c.list_zoom, c.grid_zoom),
             (ViewMode::List, None, None)
         );
+    }
+
+    #[test]
+    fn parses_columns() {
+        let (c, w) = parse("columns = \"type, permissions,bogus\"\n");
+        assert_eq!(
+            c.columns,
+            Some(vec!["type".to_owned(), "permissions".to_owned()])
+        );
+        assert_eq!(w.len(), 1);
+        assert_eq!(parse("").0.columns, None);
     }
 
     #[test]

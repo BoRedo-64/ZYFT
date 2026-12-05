@@ -17,11 +17,16 @@ use crate::view::model;
 pub(super) struct SearchState {
     pub bar: gtk::SearchBar,
     entry: gtk::SearchEntry,
+    when: gtk::DropDown,
+    kind: gtk::DropDown,
+    contents: gtk::CheckButton,
     pub button: gtk::ToggleButton,
     /// The running search, if any.
     running: RefCell<Option<gio::Cancellable>>,
     /// Bumped for every new search, so a stale poll stops.
     generation: Cell<u64>,
+    /// Set while the filters are put back, so that does not search.
+    resetting: Cell<bool>,
 }
 
 impl SearchState {
@@ -31,9 +36,20 @@ impl SearchState {
             .hexpand(true)
             .search_delay(150)
             .build();
-        let clamp = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let when_labels: Vec<&str> = search::When::ALL.iter().map(|(_, l)| *l).collect();
+        let when = gtk::DropDown::from_strings(&when_labels);
+        when.set_tooltip_text(Some("Modified"));
+        let kind_labels: Vec<&str> = search::Kind::ALL.iter().map(|(_, l)| *l).collect();
+        let kind = gtk::DropDown::from_strings(&kind_labels);
+        kind.set_tooltip_text(Some("Type"));
+        let contents = gtk::CheckButton::with_label("Contents");
+        contents.set_tooltip_text(Some("Also search inside text files"));
+        let clamp = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         clamp.set_size_request(420, -1);
         clamp.append(&entry);
+        clamp.append(&when);
+        clamp.append(&kind);
+        clamp.append(&contents);
         let bar = gtk::SearchBar::builder()
             .child(&clamp)
             .show_close_button(false)
@@ -50,9 +66,13 @@ impl SearchState {
         Self {
             bar,
             entry,
+            when,
+            kind,
+            contents,
             button,
             running: RefCell::new(None),
             generation: Cell::new(0),
+            resetting: Cell::new(false),
         }
     }
 }
@@ -76,6 +96,23 @@ impl ZyftWindow {
                 this.run_search(&entry.text());
             }
         });
+        // Changing a filter searches again.
+        let rerun = {
+            let weak = Rc::downgrade(self);
+            move || {
+                if let Some(this) = weak.upgrade() {
+                    if !this.search.resetting.get() {
+                        let text = this.search.entry.text();
+                        this.run_search(&text);
+                    }
+                }
+            }
+        };
+        let r = rerun.clone();
+        self.search.when.connect_selected_notify(move |_| r());
+        let r = rerun.clone();
+        self.search.kind.connect_selected_notify(move |_| r());
+        self.search.contents.connect_toggled(move |_| rerun());
         // Enter: go to the first result.
         let weak = Rc::downgrade(self);
         self.search.entry.connect_activate(move |_| {
@@ -145,6 +182,18 @@ impl ZyftWindow {
         if !self.search.entry.text().is_empty() {
             self.search.entry.set_text("");
         }
+        // Filters reset with the bar.
+        self.search.resetting.set(true);
+        if self.search.when.selected() != 0 {
+            self.search.when.set_selected(0);
+        }
+        if self.search.kind.selected() != 0 {
+            self.search.kind.set_selected(0);
+        }
+        if self.search.contents.is_active() {
+            self.search.contents.set_active(false);
+        }
+        self.search.resetting.set(false);
     }
 
     fn run_search(self: &Rc<Self>, query: &str) {
@@ -154,7 +203,17 @@ impl ZyftWindow {
         let generation = self.search.generation.get() + 1;
         self.search.generation.set(generation);
         let terms = model::search_terms(query);
-        if terms.is_empty() {
+        let pick = |d: &gtk::DropDown| d.selected() as usize;
+        let filters = search::Filters {
+            when: search::When::ALL
+                .get(pick(&self.search.when))
+                .map_or_else(Default::default, |w| w.0),
+            kind: search::Kind::ALL
+                .get(pick(&self.search.kind))
+                .map_or_else(Default::default, |k| k.0),
+            contents: self.search.contents.is_active(),
+        };
+        if terms.is_empty() && filters.is_default() {
             if self.model.is_searching() {
                 self.model.end_search();
                 self.list.set_location_column(false);
@@ -166,7 +225,7 @@ impl ZyftWindow {
         self.list.set_location_column(true);
         self.list.user_moved_flag().set(false);
         let root = self.location.borrow().clone();
-        let (cancel, rx) = search::start(root, terms, self.model.show_hidden());
+        let (cancel, rx) = search::start(root, terms, filters, self.model.show_hidden());
         self.search.running.replace(Some(cancel));
         self.show_info("Searching…");
 

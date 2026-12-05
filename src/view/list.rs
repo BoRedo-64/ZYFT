@@ -70,9 +70,12 @@ pub struct FileList {
     /// Name cell (list) or icon cell (grid) widget -> its list item, to
     /// find the row under the keyboard cursor (GTK has no public getter).
     name_cells: NameCells,
+    /// The tree model behind the selection, for the Name cells' expanders.
+    tree: Tree,
 }
 
 type NameCells = Rc<RefCell<HashMap<gtk::Widget, glib::WeakRef<gtk::ListItem>>>>;
+type Tree = Rc<RefCell<Option<gtk::TreeListModel>>>;
 /// Files to drag when a drag starts on the item at a position.
 type DragFiles = Rc<RefCell<Option<Box<dyn Fn(u32) -> Vec<gio::File>>>>>;
 
@@ -90,6 +93,7 @@ impl FileList {
         column_view.add_css_class("data-table");
         let hub = RowRefreshHub::new();
         let name_cells: NameCells = Rc::default();
+        let tree: Tree = Rc::default();
         let thumbs = {
             let hub = hub.clone();
             Thumbs::new(move |info| hub.announce(info))
@@ -104,6 +108,7 @@ impl FileList {
                 &list_zoom,
                 &thumbs,
                 &drag_files,
+                &tree,
             ))
             .sorter(&model::name_sorter())
             .expand(true)
@@ -154,6 +159,18 @@ impl FileList {
         column_view.append_column(&location_col);
         column_view.append_column(&size_col);
         column_view.append_column(&modified_col);
+        // Optional columns (☰ > Visible Columns), hidden by default.
+        for (key, title, width) in OPTIONAL_COLUMNS {
+            let column = gtk::ColumnViewColumn::builder()
+                .title(*title)
+                .factory(&label_factory(&hub, 0.0, optional_text(key)))
+                .sorter(&model::column_sorter(key))
+                .fixed_width(*width)
+                .resizable(true)
+                .visible(false)
+                .build();
+            column_view.append_column(&column);
+        }
         column_view.sort_by_column(Some(&name_col), gtk::SortType::Ascending);
 
         // Scrolls sideways when the columns are wider than the window
@@ -263,6 +280,7 @@ impl FileList {
             hub,
             drag_files,
             name_cells,
+            tree,
         };
         this.apply_list_font();
         this
@@ -337,6 +355,24 @@ impl FileList {
     }
 
     /// Shows the Location column (search results).
+    /// Shows or hides an optional column (`OPTIONAL_COLUMNS` key).
+    pub fn set_column_visible(&self, key: &str, visible: bool) {
+        let Some(title) = OPTIONAL_COLUMNS
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, t, _)| *t)
+        else {
+            return;
+        };
+        let columns = self.column_view.columns();
+        if let Some(column) = (0..columns.n_items())
+            .filter_map(|i| columns.item(i).and_downcast::<gtk::ColumnViewColumn>())
+            .find(|c| c.title().as_deref() == Some(title))
+        {
+            column.set_visible(visible);
+        }
+    }
+
     pub fn set_location_column(&self, visible: bool) {
         if let Some(column) = self
             .column_view
@@ -407,6 +443,12 @@ impl FileList {
 
     pub fn set_model(&self, model: &impl IsA<gtk::SelectionModel>) {
         let model = model.clone().upcast::<gtk::SelectionModel>();
+        self.tree.replace(
+            model
+                .downcast_ref::<gtk::MultiSelection>()
+                .and_then(|m| m.model())
+                .and_downcast::<gtk::TreeListModel>(),
+        );
         match self.mode.get() {
             ViewMode::List => self.column_view.set_model(Some(&model)),
             ViewMode::Grid => self.grid_view.set_model(Some(&model)),
@@ -618,8 +660,45 @@ fn name_factory(
     zoom: &Rc<Cell<u8>>,
     thumbs: &Rc<Thumbs>,
     drag: &DragFiles,
+    tree: &Tree,
 ) -> gtk::SignalListItemFactory {
     let register = cells.clone();
+    // Per cell: the tree row it shows and its "expanded" handler.
+    let expand_handlers: Rc<
+        RefCell<HashMap<gtk::ListItem, (gtk::TreeListRow, glib::SignalHandlerId)>>,
+    > = Rc::default();
+    // Points a cell's expander at the tree row for its current position.
+    // Needed on bind and whenever the position changes: GTK keeps a cell
+    // for the same item when rows move (sorting), without a new bind, and
+    // tree rows belong to positions.
+    let attach = {
+        let (tree, handlers) = (tree.clone(), expand_handlers.clone());
+        Rc::new(move |item: &gtk::ListItem| {
+            let Some(expander) = item.child().and_downcast::<gtk::TreeExpander>() else {
+                return;
+            };
+            let tree_row = (item.position() != gtk::INVALID_LIST_POSITION)
+                .then(|| tree.borrow().as_ref().and_then(|t| t.row(item.position())))
+                .flatten();
+            let mut handlers = handlers.borrow_mut();
+            if handlers.get(item).map(|(r, _)| r) == tree_row.as_ref() {
+                return;
+            }
+            if let Some((old, id)) = handlers.remove(item) {
+                old.disconnect(id);
+            }
+            if let Some(r) = &tree_row {
+                let id = r.connect_expanded_notify(|r| {
+                    if r.is_expanded() {
+                        model::FileModel::load_children(r);
+                    }
+                });
+                handlers.insert(item.clone(), (r.clone(), id));
+            }
+            expander.set_list_row(tree_row.as_ref());
+        })
+    };
+    let on_move = attach.clone();
     let drag = drag.clone();
     let (bind_zoom, thumbs) = (zoom.clone(), thumbs.clone());
     let zoom = zoom.clone();
@@ -640,12 +719,27 @@ fn name_factory(
             star.add_css_class("dim-label");
             star.set_visible(false);
             row.append(&star);
-            item.set_child(Some(&row));
+            // Folders get an arrow to show their contents in place.
+            let expander = gtk::TreeExpander::new();
+            expander.set_indent_for_icon(true);
+            expander.set_child(Some(&row));
+            item.set_child(Some(&expander));
+            let on_move = on_move.clone();
+            item.connect_position_notify(move |item| on_move(item));
             add_drag_source(row.upcast_ref(), item.downgrade(), &drag);
-            register.borrow_mut().insert(row.upcast(), item.downgrade());
+            register
+                .borrow_mut()
+                .insert(expander.upcast(), item.downgrade());
         },
         move |item, info| {
-            let Some(row) = item.child() else { return };
+            attach(item);
+            let Some(row) = item
+                .child()
+                .and_downcast::<gtk::TreeExpander>()
+                .and_then(|e| e.child())
+            else {
+                return;
+            };
             if let Some(icon) = row.first_child().and_downcast::<gtk::Image>() {
                 let px = LIST_ICON[usize::from(bind_zoom.get())];
                 let thumb = (px >= LIST_THUMB_MIN)
@@ -666,8 +760,14 @@ fn name_factory(
     );
     let cells = cells.clone();
     factory.connect_teardown(move |_, obj| {
-        if let Some(child) = obj.downcast_ref::<gtk::ListItem>().and_then(|i| i.child()) {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let Some(child) = item.child() {
             cells.borrow_mut().remove(&child);
+        }
+        if let Some((row, id)) = expand_handlers.borrow_mut().remove(item) {
+            row.disconnect(id);
         }
     });
     factory
@@ -775,7 +875,12 @@ fn set_icon(icon: &gtk::Image, info: &gio::FileInfo, thumb: Option<gtk::gdk::Tex
 
 /// Resizes an existing name cell (list) or icon cell (grid) to the zoom level.
 fn size_cell(widget: &gtk::Widget, list_zoom: &Cell<u8>, grid_zoom: &Cell<u8>) {
-    let Some(icon) = widget.first_child().and_downcast::<gtk::Image>() else {
+    // List cells are an expander around the icon + name box.
+    let content = widget
+        .downcast_ref::<gtk::TreeExpander>()
+        .and_then(|e| e.child())
+        .unwrap_or_else(|| widget.clone());
+    let Some(icon) = content.first_child().and_downcast::<gtk::Image>() else {
         return;
     };
     if widget.has_css_class(GRID_CELL) {
@@ -866,6 +971,57 @@ fn ensure_zoom_css() {
     );
 }
 
+/// Optional list columns: (key, title, width). The title lowercased is
+/// the key used by `win.sort-by`.
+pub const OPTIONAL_COLUMNS: &[(&str, &str, i32)] = &[
+    ("type", "Type", 130),
+    ("owner", "Owner", 90),
+    ("group", "Group", 90),
+    ("permissions", "Permissions", 110),
+    ("accessed", "Accessed", 120),
+    ("created", "Created", 120),
+];
+
+/// Cell text of an optional column.
+fn optional_text(key: &str) -> fn(&gio::FileInfo, Option<&glib::DateTime>) -> String {
+    fn time(info: &gio::FileInfo, attr: &str, now: Option<&glib::DateTime>) -> String {
+        let secs = info.attribute_uint64(attr);
+        match (secs, now) {
+            (0, _) | (_, None) => String::new(),
+            (secs, Some(now)) => i64::try_from(secs)
+                .ok()
+                .and_then(|s| glib::DateTime::from_unix_local(s).ok())
+                .map(|t| model::format_modified(&t, now))
+                .unwrap_or_default(),
+        }
+    }
+    match key {
+        "type" => |i, _| model::type_text(i),
+        "owner" => |i, _| {
+            i.attribute_string(gio::FILE_ATTRIBUTE_OWNER_USER)
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+        },
+        "group" => |i, _| {
+            i.attribute_string(gio::FILE_ATTRIBUTE_OWNER_GROUP)
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+        },
+        "permissions" => |i, _| {
+            if i.has_attribute(gio::FILE_ATTRIBUTE_UNIX_MODE) {
+                zyft::ops::props::long_mode_string(
+                    i.attribute_uint32(gio::FILE_ATTRIBUTE_UNIX_MODE),
+                )
+            } else {
+                String::new()
+            }
+        },
+        "accessed" => |i, now| time(i, gio::FILE_ATTRIBUTE_TIME_ACCESS, now),
+        "created" => |i, now| time(i, gio::FILE_ATTRIBUTE_TIME_CREATED, now),
+        _ => |_, _| String::new(),
+    }
+}
+
 /// A one-label column. `text` gets the item and the current local time.
 fn label_factory(
     hub: &RowRefreshHub,
@@ -875,7 +1031,10 @@ fn label_factory(
     live_factory(
         hub,
         move |item| {
-            let label = gtk::Label::builder().xalign(xalign).build();
+            let label = gtk::Label::builder()
+                .xalign(xalign)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
             label.add_css_class("dim-label");
             label.add_css_class("numeric");
             item.set_child(Some(&label));

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 use zyft::ops::Resolution;
 
 struct Shared<T> {
@@ -104,6 +104,8 @@ pub async fn ask_conflict(
     dest_name: &str,
     is_dir: bool,
     remaining: usize,
+    existing: &gio::File,
+    incoming: &gio::File,
 ) -> Option<(Resolution, bool)> {
     let dialog = dialog_window(parent, "Name Conflict");
     let root = padded_box();
@@ -123,6 +125,12 @@ pub async fn ask_conflict(
     hint.add_css_class("dim-label");
     root.append(&title);
     root.append(&hint);
+    // The two items side by side, filled in after the dialog shows.
+    let cards = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    cards.set_homogeneous(true);
+    cards.append(&comparison_card("Existing", existing));
+    cards.append(&comparison_card("Replace with", incoming));
+    root.append(&cards);
 
     let apply_all = gtk::CheckButton::with_label(&format!(
         "Apply to the other {remaining} conflict{}",
@@ -171,6 +179,65 @@ pub async fn ask_conflict(
     dialog.present();
     keep.grab_focus();
     rx.await
+}
+
+/// A column with a thumbnail (or icon), a caption, size and date of
+/// `file`. Info and thumbnail load asynchronously.
+fn comparison_card(caption: &str, file: &gio::File) -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let image = gtk::Image::from_icon_name("text-x-generic");
+    image.set_pixel_size(96);
+    let title = gtk::Label::new(Some(caption));
+    title.add_css_class("heading");
+    let details = gtk::Label::new(None);
+    details.add_css_class("dim-label");
+    details.set_justify(gtk::Justification::Center);
+    card.append(&image);
+    card.append(&title);
+    card.append(&details);
+    let file = file.clone();
+    glib::spawn_future_local(async move {
+        let Ok(info) = file
+            .query_info_future(
+                "standard::type,standard::icon,standard::size,standard::content-type,time::modified",
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                glib::Priority::DEFAULT,
+            )
+            .await
+        else {
+            return;
+        };
+        if let Some(icon) = info.icon() {
+            image.set_from_gicon(&icon);
+        }
+        let when = info
+            .modification_date_time()
+            .and_then(|t| t.to_local().ok())
+            .and_then(|t| t.format("%e %b %Y %H:%M").ok())
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
+        let is_dir = info.file_type() == gio::FileType::Directory;
+        let size = if is_dir {
+            "Folder".to_owned()
+        } else {
+            glib::format_size(u64::try_from(info.size()).unwrap_or(0)).to_string()
+        };
+        details.set_text(&format!("{size}\n{when}"));
+        // Thumbnail for local files the thumbnailers handle.
+        let (Some(path), Some(mime), false) = (file.path(), info.content_type(), is_dir) else {
+            return;
+        };
+        let mtime = info.attribute_uint64("time::modified");
+        let uri = file.uri().to_string();
+        let mime = mime.to_string();
+        if let Ok(Some(texture)) =
+            gio::spawn_blocking(move || crate::thumbs::large_blocking(&uri, &path, mtime, &mime))
+                .await
+        {
+            image.set_paintable(Some(&texture));
+        }
+    });
+    card
 }
 
 /// Asks to confirm a destructive action. Cancel has the focus; returns

@@ -64,10 +64,6 @@ impl ZyftWindow {
         name: String,
         format: Format,
     ) {
-        if self.ops.running.borrow().is_some() {
-            self.show_info("Another operation is still running");
-            return;
-        }
         let location = gio::File::for_path(&dir);
         let label = format!("Compressing into “{name}{}”", format.ext());
         let weak = Rc::downgrade(self);
@@ -89,10 +85,6 @@ impl ZyftWindow {
     }
 
     pub(super) fn extract_selected(self: &Rc<Self>) {
-        if self.ops.running.borrow().is_some() {
-            self.show_info("Another operation is still running");
-            return;
-        }
         let selected = self.selected();
         if !Self::selection_is_archives(&selected.infos) {
             return;
@@ -119,11 +111,6 @@ impl ZyftWindow {
                 let mut password: Option<String> = None;
                 loop {
                     let Some(this) = weak.upgrade() else { return };
-                    // The password dialog leaves time to start something else.
-                    if this.ops.running.borrow().is_some() {
-                        failure = Some(Some("Another operation is still running".to_owned()));
-                        break 'archives;
-                    }
                     let (p, pw) = (path.clone(), password.clone());
                     let result = this
                         .run_operation(&label, move |ctl| archive::extract(&p, pw.as_deref(), &ctl))

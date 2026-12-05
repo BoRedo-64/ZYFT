@@ -21,7 +21,8 @@ use gtk::{gio, glib};
 /// fast, name-based guess.
 pub const LIST_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
 standard::icon,standard::fast-content-type,standard::size,standard::is-hidden,\
-standard::is-backup,standard::target-uri,time::modified";
+standard::is-backup,standard::target-uri,time::modified,time::access,time::created,\
+owner::user,owner::group,unix::mode";
 
 pub struct FileModel {
     /// Lists the folder (async, in batches). Its items are copied into
@@ -34,7 +35,14 @@ pub struct FileModel {
     pub filtered: gtk::FilterListModel,
     filter: gtk::CustomFilter,
     show_hidden: Rc<Cell<bool>>,
-    pub sorted: gtk::SortListModel,
+    /// The folder's items (or search results), filtered and sorted.
+    pub sort_model: gtk::SortListModel,
+    /// What the views show, in view order: `sort_model`, with the contents
+    /// of folders expanded in the list view under them. Positions here are
+    /// the selection's positions.
+    pub sorted: gtk::TreeListModel,
+    /// Folders can be expanded (list view, not searching).
+    expandable: Rc<Cell<bool>>,
     pub selection: gtk::MultiSelection,
     /// Name -> item in `store`, so a change finds its item in O(1).
     index: Rc<RefCell<HashMap<PathBuf, gio::FileInfo>>>,
@@ -69,8 +77,27 @@ impl FileModel {
         if let Some(column_sorter) = column_sorter {
             sorter.append(column_sorter);
         }
-        let sorted = gtk::SortListModel::new(Some(filtered.clone()), Some(sorter));
-        sorted.set_incremental(true);
+        let sort_model = gtk::SortListModel::new(Some(filtered.clone()), Some(sorter.clone()));
+        sort_model.set_incremental(true);
+
+        // Expanding a folder makes an empty child listing; it starts
+        // reading only when the row is really expanded (`load_children`),
+        // since GTK also asks for it just to know a row is expandable.
+        let expandable = Rc::new(Cell::new(true));
+        let searching = Rc::new(Cell::new(false));
+        let (can, child_filter, in_search) =
+            (expandable.clone(), filter.clone(), searching.clone());
+        let sorted = gtk::TreeListModel::new(sort_model.clone(), true, false, move |obj| {
+            let info = obj.downcast_ref::<gio::FileInfo>()?;
+            if !can.get() || in_search.get() || !is_dir(info) {
+                return None;
+            }
+            item_file(info)?.path()?;
+            let list = gtk::DirectoryList::new(Some(LIST_ATTRIBUTES), None::<&gio::File>);
+            let filtered = gtk::FilterListModel::new(Some(list), Some(child_filter.clone()));
+            let sorted = gtk::SortListModel::new(Some(filtered), Some(sorter.clone()));
+            Some(sorted.upcast())
+        });
 
         let selection = gtk::MultiSelection::new(Some(sorted.clone()));
 
@@ -102,14 +129,57 @@ impl FileModel {
             loader,
             store,
             results: gio::ListStore::new::<gio::FileInfo>(),
-            searching: Rc::new(Cell::new(false)),
+            searching,
             filtered,
             filter,
             show_hidden,
+            sort_model,
             sorted,
+            expandable,
             selection,
             index,
             mirroring,
+        }
+    }
+
+    /// Allows expanding folders (list view) or not (icon view, search);
+    /// turning it off collapses everything.
+    pub fn set_expandable(&self, on: bool) {
+        if self.expandable.replace(on) && !on {
+            self.collapse_all();
+        }
+    }
+
+    /// Collapses every expanded folder (top-level rows collapse their
+    /// children with them).
+    pub fn collapse_all(&self) {
+        let mut i = 0;
+        while i < self.sorted.n_items() {
+            if let Some(row) = self.sorted.row(i) {
+                if row.depth() == 0 && row.is_expanded() {
+                    row.set_expanded(false);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Starts reading an expanded folder's contents (once).
+    pub fn load_children(row: &gtk::TreeListRow) {
+        let Some(info) = row.item().and_downcast::<gio::FileInfo>() else {
+            return;
+        };
+        let list = row
+            .children()
+            .and_downcast::<gtk::SortListModel>()
+            .and_then(|s| s.model())
+            .and_downcast::<gtk::FilterListModel>()
+            .and_then(|f| f.model())
+            .and_downcast::<gtk::DirectoryList>();
+        if let (Some(list), Some(file)) = (list, item_file(&info)) {
+            if list.file().is_none() {
+                list.set_file(Some(&file));
+            }
         }
     }
 
@@ -126,6 +196,7 @@ impl FileModel {
     /// Shows an empty result list instead of the folder (the folder keeps
     /// loading and updating underneath).
     pub fn begin_search(&self) {
+        self.collapse_all();
         self.results.remove_all();
         if !self.searching.replace(true) {
             self.filtered.set_model(Some(&self.results));
@@ -365,6 +436,46 @@ pub fn modified_sorter() -> gtk::CustomSorter {
         }
         _ => gtk::Ordering::Equal,
     })
+}
+
+/// A sorter on a key of each item, then by name.
+fn key_sorter<K: Ord>(key: impl Fn(&gio::FileInfo) -> K + 'static) -> gtk::CustomSorter {
+    gtk::CustomSorter::new(move |a, b| match (info(a), info(b)) {
+        (Some(a), Some(b)) => key(a).cmp(&key(b)).then_with(|| by_name(a, b)).into(),
+        _ => gtk::Ordering::Equal,
+    })
+}
+
+/// "Folder", or the content type's description ("PNG image").
+pub fn type_text(info: &gio::FileInfo) -> String {
+    if is_dir(info) {
+        return "Folder".to_owned();
+    }
+    info.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE)
+        .or_else(|| info.content_type())
+        .map(|ct| gio::content_type_get_description(&ct).to_string())
+        .unwrap_or_default()
+}
+
+/// Sorters for the optional list columns, by column key.
+pub fn column_sorter(key: &str) -> gtk::CustomSorter {
+    let string = |attr: &'static str| {
+        key_sorter(move |i| {
+            i.attribute_string(attr)
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default()
+        })
+    };
+    match key {
+        // Folders first among types too ("Folder" would sort mid-list).
+        "type" => key_sorter(|i| (!is_dir(i), type_text(i).to_lowercase())),
+        "owner" => string(gio::FILE_ATTRIBUTE_OWNER_USER),
+        "group" => string(gio::FILE_ATTRIBUTE_OWNER_GROUP),
+        "permissions" => key_sorter(|i| i.attribute_uint32(gio::FILE_ATTRIBUTE_UNIX_MODE) & 0o7777),
+        "accessed" => key_sorter(|i| i.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_ACCESS)),
+        "created" => key_sorter(|i| i.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_CREATED)),
+        _ => name_sorter(),
+    }
 }
 
 // ---------------------------------------------------------------------------

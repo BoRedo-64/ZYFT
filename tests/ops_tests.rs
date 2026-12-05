@@ -703,3 +703,86 @@ fn encrypted_archive_extracts_with_the_right_password() {
         "classified"
     );
 }
+
+#[test]
+fn restore_item_by_date_picks_that_exact_item() {
+    let tmp = TempDir::new().expect("tempdir");
+    let trash = fake_trash(tmp.path());
+    let home = tmp.path().join("home");
+    fs::create_dir(&home).expect("mkdir");
+    let orig = home.join("x.txt");
+    let path = orig.display().to_string();
+    put_in_trash(&trash, "x.txt", &path, "2026-01-01T10:00:00", "old");
+    put_in_trash(&trash, "x.2.txt", &path, "2026-01-02T10:00:00", "new");
+    let wanted = trash::Trashed {
+        orig: orig.clone(),
+        date: Some("2026-01-01T10:00:00".to_owned()),
+    };
+    let report = trash::restore_items_from(std::slice::from_ref(&trash), &[wanted]);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(fs::read_to_string(&orig).expect("restored"), "old");
+    // The newer one stays in the trash with its info.
+    assert!(trash.dir.join("files/x.2.txt").exists());
+    assert!(trash.dir.join("info/x.2.txt.trashinfo").exists());
+    assert!(!trash.dir.join("info/x.txt.trashinfo").exists());
+}
+
+#[test]
+fn delete_items_removes_only_the_chosen_item() {
+    let tmp = TempDir::new().expect("tempdir");
+    let trash = fake_trash(tmp.path());
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    put_in_trash(
+        &trash,
+        "a",
+        &a.display().to_string(),
+        "2026-01-01T10:00:00",
+        "a",
+    );
+    put_in_trash(
+        &trash,
+        "b",
+        &b.display().to_string(),
+        "2026-01-01T10:00:00",
+        "b",
+    );
+    let wanted = trash::Trashed {
+        orig: a,
+        date: None,
+    };
+    let report = trash::delete_items_from(std::slice::from_ref(&trash), &[wanted], &Control::new());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.deleted, 1);
+    assert!(!trash.dir.join("files/a").exists());
+    assert!(!trash.dir.join("info/a.trashinfo").exists());
+    assert!(trash.dir.join("files/b").exists());
+}
+
+#[test]
+fn enclosed_permissions_skip_links_and_keep_exec() {
+    use zyft::ops::props::{apply_tree_levels, TreeLevels};
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join("sub")).expect("mkdir");
+    fs::write(root.join("a.txt"), "a").expect("write");
+    fs::write(root.join("sub/run.sh"), "#!/bin/sh").expect("write");
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, "o").expect("write");
+    symlink(&outside, root.join("link")).expect("symlink");
+    let mode = |p: &Path| fs::symlink_metadata(p).expect("meta").permissions().mode() & 0o7777;
+    fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o666)).expect("chmod");
+    fs::set_permissions(root.join("sub/run.sh"), fs::Permissions::from_mode(0o777)).expect("chmod");
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o666)).expect("chmod");
+    let root_before = mode(&root);
+
+    let levels = TreeLevels::from_dir_mode(0o40750);
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let r = apply_tree_levels(&root, &levels, &never);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(mode(&root.join("a.txt")), 0o640);
+    assert_eq!(mode(&root.join("sub/run.sh")), 0o751);
+    assert_eq!(mode(&root.join("sub")), 0o750);
+    assert_eq!(mode(&outside), 0o666, "symlink target must not change");
+    assert_eq!(mode(&root), root_before, "the folder itself is not changed");
+}

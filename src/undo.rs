@@ -10,6 +10,16 @@ use gtk::gio;
 use gtk::prelude::*;
 use zyft::ops::undo::History;
 
+/// What a new file was made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewKind {
+    Empty,
+    /// A copy of this template (URI).
+    Template(String),
+    /// A symlink to this path.
+    Link(PathBuf),
+}
+
 /// One undoable operation, described by URIs/paths so it can be replayed.
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -25,6 +35,14 @@ pub enum Op {
     NewFolder(String),
     /// Original paths of items moved to the trash.
     Trashed(Vec<PathBuf>),
+    /// Original paths of items restored from the trash (Restore).
+    Restored(Vec<PathBuf>),
+    /// A new file (New Document, Make Link): undo trashes it, redo makes
+    /// it again.
+    NewFile {
+        uri: String,
+        kind: NewKind,
+    },
     /// Archives created or extracted (URIs); undo trashes them, no redo.
     Made(Vec<String>),
 }
@@ -46,7 +64,13 @@ impl Op {
             Op::Moved(v) => format!("move of {}", n(v.len(), "item")),
             Op::Copied(v) => format!("copy of {}", n(v.len(), "item")),
             Op::NewFolder(_) => "new folder".to_owned(),
+            Op::NewFile {
+                kind: NewKind::Link(_),
+                ..
+            } => "new link".to_owned(),
+            Op::NewFile { .. } => "new document".to_owned(),
             Op::Trashed(v) => format!("trashing of {}", n(v.len(), "item")),
+            Op::Restored(v) => format!("restore of {}", n(v.len(), "item")),
             Op::Made(_) => "archive operation".to_owned(),
         }
     }
@@ -62,9 +86,9 @@ pub fn record(op: Op) {
     let empty = match &op {
         Op::Renamed { pairs, .. } => pairs.is_empty(),
         Op::Moved(v) | Op::Copied(v) => v.is_empty(),
-        Op::Trashed(v) => v.is_empty(),
+        Op::Trashed(v) | Op::Restored(v) => v.is_empty(),
         Op::Made(v) => v.is_empty(),
-        Op::NewFolder(_) => false,
+        Op::NewFolder(_) | Op::NewFile { .. } => false,
     };
     if !empty {
         HISTORY.with(|h| h.borrow_mut().push(op));
