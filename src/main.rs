@@ -97,6 +97,7 @@ fn main() -> glib::ExitCode {
         config::set_view_prefs(config.view_prefs());
         config::set_columns(config.columns.clone().unwrap_or_default());
         sidebar::set_collapsed(config.sidebar_collapsed);
+        sidebar::set_hidden(config.sidebar_hidden.clone());
         theme::install(config.look);
         // The logo (installed by `make install` into the hicolor theme).
         gtk::Window::set_default_icon_name(APP_ID);

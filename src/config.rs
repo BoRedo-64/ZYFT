@@ -19,6 +19,8 @@ pub struct Config {
     pub show_hidden: bool,
     /// Sidebar collapsed to its icons (the arrow above Trash).
     pub sidebar_collapsed: bool,
+    /// Built-in places removed from the sidebar: `sidebar_hidden = "music,videos"`.
+    pub sidebar_hidden: Vec<String>,
     /// Folder for windows opened without a PATH. `~` is expanded.
     pub start_dir: Option<PathBuf>,
     /// `view = "list"` or `"grid"`.
@@ -191,6 +193,22 @@ fn parse_with_home(text: &str, home: &std::path::Path) -> (Config, Vec<String>) 
                 Value::Bool(b) => config.sidebar_collapsed = b,
                 _ => warnings.push(format!(
                     "line {}: sidebar_collapsed must be true or false, got {raw}",
+                    n + 1
+                )),
+            },
+            "sidebar_hidden" => match parse_value(raw) {
+                Value::Str(s) => {
+                    config.sidebar_hidden.clear();
+                    for key in s.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                        if crate::sidebar::PLACES.iter().any(|(k, _)| *k == key) {
+                            config.sidebar_hidden.push(key.to_owned());
+                        } else {
+                            warnings.push(format!("line {}: unknown sidebar place {key}", n + 1));
+                        }
+                    }
+                }
+                _ => warnings.push(format!(
+                    "line {}: sidebar_hidden must be a quoted list like \"music,videos\", got {raw}",
                     n + 1
                 )),
             },
@@ -441,6 +459,17 @@ mod tests {
             (c.view, c.list_zoom, c.grid_zoom),
             (ViewMode::List, None, None)
         );
+    }
+
+    #[test]
+    fn parses_sidebar_hidden() {
+        let (c, w) = parse("sidebar_hidden = \"music, videos,bogus\"\n");
+        assert_eq!(
+            c.sidebar_hidden,
+            vec!["music".to_owned(), "videos".to_owned()]
+        );
+        assert_eq!(w.len(), 1);
+        assert!(parse("").0.sidebar_hidden.is_empty());
     }
 
     #[test]

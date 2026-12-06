@@ -27,6 +27,8 @@ const DEFAULT_WIDTH: i32 = 156;
 thread_local! {
     /// Collapsed or not: the same in every window, saved in the config.
     static COLLAPSED: Cell<bool> = const { Cell::new(false) };
+    /// Built-in places removed from the sidebar (their keys), from the config.
+    static HIDDEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Every sidebar, so collapsing one collapses all.
     static SIDEBARS: RefCell<Vec<Weak<Inner>>> = const { RefCell::new(Vec::new()) };
 }
@@ -38,6 +40,30 @@ pub fn set_collapsed(collapsed: bool) {
 
 fn collapsed() -> bool {
     COLLAPSED.with(Cell::get)
+}
+
+/// The built-in places that are removable, in sidebar order: key and name.
+pub const PLACES: [(&str, &str); 11] = [
+    ("recent", "Recent"),
+    ("starred", "Starred"),
+    ("home", "Home"),
+    ("documents", "Documents"),
+    ("downloads", "Downloads"),
+    ("pictures", "Pictures"),
+    ("music", "Music"),
+    ("videos", "Videos"),
+    ("computer", "Computer"),
+    ("network", "Network"),
+    ("trash", "Trash"),
+];
+
+/// The places removed from new sidebars (from the config).
+pub fn set_hidden(keys: Vec<String>) {
+    HIDDEN.with(|h| *h.borrow_mut() = keys);
+}
+
+fn is_hidden(key: &str) -> bool {
+    HIDDEN.with(|h| h.borrow().iter().any(|k| k == key))
 }
 
 /// What the sidebar asks of its tab.
@@ -52,7 +78,8 @@ pub struct Callbacks {
 
 #[derive(Clone)]
 enum Kind {
-    Place,
+    /// A built-in place, by its key in PLACES.
+    Place(&'static str),
     /// Position among the bookmarks.
     Bookmark(usize),
     Mount(gio::Mount),
@@ -325,6 +352,40 @@ impl Inner {
             SIDEBARS.with(|all| all.borrow().iter().filter_map(Weak::upgrade).collect());
         for inner in all {
             inner.apply_collapsed();
+        }
+    }
+
+    /// Removes the built-in place `key` from every sidebar, or adds it back;
+    /// saved as `sidebar_hidden`.
+    fn set_place_hidden(self: &Rc<Self>, key: &str, hide: bool) {
+        let keys: Vec<String> = HIDDEN.with(|h| {
+            let mut h = h.borrow_mut();
+            h.retain(|k| k != key);
+            if hide {
+                h.push(key.to_owned());
+            }
+            // In sidebar order, so the saved list reads naturally.
+            PLACES
+                .iter()
+                .filter(|(k, _)| h.iter().any(|x| x == k))
+                .map(|(k, _)| (*k).to_owned())
+                .collect()
+        });
+        set_hidden(keys.clone());
+        let weak = Rc::downgrade(self);
+        crate::config::schedule_save(
+            "sidebar_hidden",
+            format!("\"{}\"", keys.join(",")),
+            move |msg| {
+                if let Some(inner) = weak.upgrade() {
+                    (inner.callbacks.error)(msg);
+                }
+            },
+        );
+        let all: Vec<Rc<Inner>> =
+            SIDEBARS.with(|all| all.borrow().iter().filter_map(Weak::upgrade).collect());
+        for inner in all {
+            inner.rebuild();
         }
     }
 
@@ -635,7 +696,12 @@ impl Inner {
     fn install_menu(self: &Rc<Self>) {
         let group = gio::SimpleActionGroup::new();
         type EntryFn = fn(&Rc<Inner>, Entry);
-        let actions: [(&str, EntryFn); 5] = [
+        let actions: [(&str, EntryFn); 6] = [
+            ("hide-place", |inner, e| {
+                if let Kind::Place(key) = e.kind {
+                    inner.set_place_hidden(key, true);
+                }
+            }),
             ("open-tab", |inner, e| {
                 if let Some(f) = e.file {
                     (inner.callbacks.open_in_new_tab)(f);
@@ -677,7 +743,36 @@ impl Inner {
             });
             group.add_action(&action);
         }
+        let show = gio::SimpleAction::new("show-place", Some(glib::VariantTy::STRING));
+        let weak = Rc::downgrade(self);
+        show.connect_activate(move |_, key| {
+            let Some(inner) = weak.upgrade() else { return };
+            if let Some(key) = key.and_then(|k| k.get::<String>()) {
+                inner.set_place_hidden(&key, false);
+            }
+        });
+        group.add_action(&show);
         self.root.insert_action_group("sidebar", Some(&group));
+
+        // On the Collapse row: only "Add Back to Sidebar", so removed places
+        // can come back even when no other row is left.
+        if let Some(toggle_list) = self.toggle.parent() {
+            let click = gtk::GestureClick::builder()
+                .button(gdk::BUTTON_SECONDARY)
+                .build();
+            let weak = Rc::downgrade(self);
+            click.connect_pressed(move |gesture, _, x, y| {
+                let Some(inner) = weak.upgrade() else { return };
+                let Some(restore) = restore_item() else {
+                    return;
+                };
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let menu = gio::Menu::new();
+                menu.append_item(&restore);
+                inner.popup(&menu, &inner.toggle, x, y);
+            });
+            toggle_list.add_controller(click);
+        }
 
         for list in [&self.list, &self.bottom] {
             let click = gtk::GestureClick::builder()
@@ -727,6 +822,10 @@ impl Inner {
             }
             _ => {}
         }
+        let place_section = gio::Menu::new();
+        if let Kind::Place(_) = entry.kind {
+            place_section.append_item(&item("Remove from Sidebar", "sidebar.hide-place"));
+        }
         if entry
             .file
             .as_ref()
@@ -735,22 +834,28 @@ impl Inner {
             extra.append(Some("Empty Trash…"), Some("win.empty-trash"));
         }
         menu.append_section(None, &extra);
-        if menu.n_items() == 0 {
-            return;
+        if let Some(restore) = restore_item() {
+            place_section.append_item(&restore);
         }
-        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        menu.append_section(None, &place_section);
+        let Some(row) = self.row_at(index) else {
+            return;
+        };
+        self.popup(&menu, &row, x, y);
+    }
+
+    /// Pops up `menu` from `row`, pointing at (x, y) in the row's list.
+    fn popup(&self, menu: &gio::Menu, row: &gtk::ListBoxRow, x: f64, y: f64) {
+        let popover = gtk::PopoverMenu::from_model(Some(menu));
         popover.set_has_arrow(false);
         popover.set_halign(gtk::Align::Start);
         // Parented to the row (not the list inside the scrolled window, where
         // GTK sized the menu too short and made it scroll).
-        let Some(row) = self.row_at(index) else {
-            return;
-        };
         let Some(list) = row.parent() else { return };
         let at = list
-            .compute_point(&row, &gtk::graphene::Point::new(x as f32, y as f32))
+            .compute_point(row, &gtk::graphene::Point::new(x as f32, y as f32))
             .unwrap_or_else(|| gtk::graphene::Point::new(x as f32, y as f32));
-        popover.set_parent(&row);
+        popover.set_parent(row);
         popover.set_pointing_to(Some(&gdk::Rectangle::new(
             at.x() as i32,
             at.y() as i32,
@@ -804,6 +909,23 @@ impl Inner {
 }
 
 /// Recent and Starred are views, not folders to drop into.
+/// "Add Back to Sidebar", a submenu of the removed places (None if none).
+fn restore_item() -> Option<gio::MenuItem> {
+    let sub = gio::Menu::new();
+    for (key, label) in PLACES.iter().filter(|(k, _)| is_hidden(k)) {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some("sidebar.show-place"), Some(&key.to_variant()));
+        sub.append_item(&item);
+    }
+    if sub.n_items() == 0 {
+        return None;
+    }
+    Some(gio::MenuItem::new_submenu(
+        Some("Add Back to Sidebar"),
+        &sub,
+    ))
+}
+
 fn is_virtual(file: &gio::File) -> bool {
     file.has_uri_scheme("recent") || file.has_uri_scheme("network") || file.uri() == STARRED_URI
 }
@@ -821,47 +943,51 @@ fn entries() -> Vec<Entry> {
             _ => home.join(fallback),
         }
     };
-    let place = |label: &str, icon: &str, file: gio::File| Entry {
-        label: label.to_owned(),
+    let place = |key: &'static str, icon: &str, file: gio::File| Entry {
+        label: PLACES
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(key, |(_, l)| l)
+            .to_owned(),
         icon: themed(icon),
         file: Some(file),
-        kind: Kind::Place,
+        kind: Kind::Place(key),
         section: 0,
     };
     let mut out = vec![
         place(
-            "Recent",
+            "recent",
             "document-open-recent-symbolic",
             gio::File::for_uri("recent:///"),
         ),
         place(
-            "Starred",
+            "starred",
             "starred-symbolic",
             gio::File::for_uri(STARRED_URI),
         ),
-        place("Home", "user-home-symbolic", gio::File::for_path(&home)),
+        place("home", "user-home-symbolic", gio::File::for_path(&home)),
         place(
-            "Documents",
+            "documents",
             "folder-documents-symbolic",
             gio::File::for_path(xdg(glib::UserDirectory::Documents, "Documents")),
         ),
         place(
-            "Downloads",
+            "downloads",
             "folder-download-symbolic",
             gio::File::for_path(xdg(glib::UserDirectory::Downloads, "Downloads")),
         ),
         place(
-            "Pictures",
+            "pictures",
             "folder-pictures-symbolic",
             gio::File::for_path(xdg(glib::UserDirectory::Pictures, "Pictures")),
         ),
         place(
-            "Music",
+            "music",
             "folder-music-symbolic",
             gio::File::for_path(xdg(glib::UserDirectory::Music, "Music")),
         ),
         place(
-            "Videos",
+            "videos",
             "folder-videos-symbolic",
             gio::File::for_path(xdg(glib::UserDirectory::Videos, "Videos")),
         ),
@@ -887,18 +1013,20 @@ fn entries() -> Vec<Entry> {
         });
     }
     out.push(Entry {
-        label: "Computer".to_owned(),
-        icon: themed("drive-harddisk-symbolic"),
-        file: Some(gio::File::for_path("/")),
-        kind: Kind::Place,
         section: 2,
+        ..place(
+            "computer",
+            "drive-harddisk-symbolic",
+            gio::File::for_path("/"),
+        )
     });
     out.push(Entry {
-        label: "Network".to_owned(),
-        icon: themed("network-workgroup-symbolic"),
-        file: Some(gio::File::for_uri("network:///")),
-        kind: Kind::Place,
         section: 2,
+        ..place(
+            "network",
+            "network-workgroup-symbolic",
+            gio::File::for_uri("network:///"),
+        )
     });
     for device in places::devices() {
         match device {
@@ -921,10 +1049,11 @@ fn entries() -> Vec<Entry> {
     out.push(Entry {
         section: BOTTOM,
         ..place(
-            "Trash",
+            "trash",
             "user-trash-symbolic",
             gio::File::for_uri("trash:///"),
         )
     });
+    out.retain(|e| !matches!(e.kind, Kind::Place(key) if is_hidden(key)));
     out
 }

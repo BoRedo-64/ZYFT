@@ -14,6 +14,10 @@ While the version is 0.x, minor releases may change behavior or config keys.
   background tinted with its accent made vivid (same hue, more saturation),
   so muted themes get color too. It follows theme changes live. The faint
   accent glow in the corner is gone.
+- Built-in sidebar places (Recent, Starred, Home, the standard folders,
+  Computer, Network, Trash) can be removed with Remove from Sidebar in their
+  right-click menu and brought back with Add Back to Sidebar (also on the
+  Collapse row). Saved as `sidebar_hidden`, the same in every window.
 - The sidebar collapses to its icons with "Collapse" above Trash (or F9).
   Collapsed, the names show as tooltips, the current place is its icon in
   the accent color and a hovered one a darker shade of it, without

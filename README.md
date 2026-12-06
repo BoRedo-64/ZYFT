@@ -148,7 +148,9 @@ Trash, or F9) shrinks it to its icons, with the names as tooltips: the
 current place is its icon in the accent color and a hovered one a darker
 shade of it, without backgrounds. It stays that way in every window and is
 saved.
-Dragging a collapsed sidebar wider expands it. Drop files on a place to move/copy them there (on
+Dragging a collapsed sidebar wider expands it. Right click a built-in place
+(Recent through Videos, Computer, Network, Trash) for Remove from Sidebar;
+Add Back to Sidebar, in the same menu or on Collapse, brings it back. Drop files on a place to move/copy them there (on
 Trash: move to the Trash); drop a folder on empty sidebar space to bookmark
 it. Drag a bookmark onto another one to move it to that place. Right click
 a place for Open in New Tab / Window, Rename… and Remove from Bookmarks (on
@@ -313,6 +315,7 @@ GTK theme and full-color icons. The look adds about 5 ms to a cold start.
 ```toml
 show_hidden = false            # Ctrl+H toggles and saves this
 sidebar_collapsed = false      # icons only; F9 or the sidebar arrow saves this
+sidebar_hidden = "music,videos" # built-in places removed from the sidebar
 start_dir = "~/Documents"      # folder for `zyft` without PATH
 view = "list"                  # "list" or "grid" (icons); saved on change
 list_zoom = 0                  # 0..4, saved on change
