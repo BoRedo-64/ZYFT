@@ -106,8 +106,14 @@ pub fn path() -> PathBuf {
 /// (nothing is created); problems are logged and the defaults kept.
 pub fn load() -> Config {
     let path = path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            // A stray invalid byte should not throw away every setting: read
+            // what can be read. (Saving refuses to touch such a file.)
+            let text = String::from_utf8_lossy(&bytes);
+            if matches!(text, std::borrow::Cow::Owned(_)) {
+                tracing::warn!(path = %path.display(), "config is not valid UTF-8; reading it anyway");
+            }
             let (config, warnings) = parse(&text);
             for w in warnings {
                 tracing::warn!(path = %path.display(), "config: {w}");
@@ -313,7 +319,8 @@ pub fn set_value(text: &str, key: &str, value: &str) -> String {
 }
 
 /// Blocking: updates keys in the config file, atomically (temp file, then
-/// rename). Creates `~/.config/zyft/` if needed.
+/// rename; a symlinked config stays a symlink). Creates `~/.config/zyft/`
+/// if needed.
 fn write_keys(values: &BTreeMap<&'static str, String>) -> std::io::Result<()> {
     let path = path();
     let mut text = match std::fs::read_to_string(&path) {
@@ -324,12 +331,7 @@ fn write_keys(values: &BTreeMap<&'static str, String>) -> std::io::Result<()> {
     for (key, value) in values {
         text = set_value(&text, key, value);
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    zyft::ops::files::write_atomic(&path, text.as_bytes())
 }
 
 thread_local! {

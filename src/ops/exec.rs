@@ -98,6 +98,9 @@ pub struct Report {
     pub created: Vec<OsString>,
     /// (source URI, final URI) of every item placed, for undo.
     pub done: Vec<(String, String)>,
+    /// Original paths of existing items that Replace moved to the trash
+    /// (undo restores them).
+    pub replaced: Vec<PathBuf>,
     pub errors: Vec<String>,
     pub cancelled: bool,
 }
@@ -292,7 +295,13 @@ fn verify(src: &gio::File, copy: &gio::File, cancel: &gio::Cancellable) -> bool 
 
 /// Puts one item in place. Returns Ok(true) if it was created, Ok(false)
 /// if there was nothing to do.
-fn place(mode: Mode, item: &Item, ctl: &Control) -> Result<bool, String> {
+/// `replaced` gets the path of an existing item moved to the trash by Replace.
+fn place(
+    mode: Mode,
+    item: &Item,
+    ctl: &Control,
+    replaced: &mut Vec<PathBuf>,
+) -> Result<bool, String> {
     let cancel = &ctl.cancel;
     let src = gio::File::for_uri(&item.src_uri);
     let dest_dir = gio::File::for_uri(&item.dest_dir_uri);
@@ -370,6 +379,10 @@ fn place(mode: Mode, item: &Item, ctl: &Control) -> Result<bool, String> {
                 &e,
             ));
         }
+        // Recorded even if a later step fails, so undo can still bring it back.
+        if let Some(path) = dest.path() {
+            replaced.push(path);
+        }
     }
 
     // 3. Final name. Without OVERWRITE this fails if the name got taken.
@@ -422,7 +435,7 @@ pub fn run(mode: Mode, items: &[Item], ctl: &Control) -> Report {
             break;
         }
         ctl.update(|p| p.current = item.dest_name.to_string_lossy().into_owned());
-        match place(mode, item, ctl) {
+        match place(mode, item, ctl, &mut report.replaced) {
             Ok(true) => {
                 report.created.push(item.dest_name.clone());
                 let dest = gio::File::for_uri(&item.dest_dir_uri).child(&item.dest_name);

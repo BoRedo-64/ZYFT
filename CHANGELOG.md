@@ -8,6 +8,29 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Fixed
+
+- Undo after pasting with Replace now also brings back the item that was
+  replaced (it was left in the Trash). Redo replaces it again.
+- Saving settings or starred files no longer turns a symlinked
+  `config.toml` (e.g. from a dotfiles repository) into a plain file; the
+  file the link points to is updated.
+- `zyft some/file.txt` opens the file's folder with the file selected,
+  instead of a window saying "Not a directory".
+- A `start_dir` that does not exist falls back to the home folder instead
+  of opening an error window.
+- Compress works for files whose names start with `@` (bsdtar read them as
+  "include this archive").
+- A config file with an invalid byte is still read; before, every setting
+  was ignored.
+
+### Changed
+
+- `zyft A B` opens a window for each path (before: only the last), and
+  `--` ends the options (`zyft -- -folder`).
+- The desktop file passes URIs (`%U`), so `sftp://`, `smb://` and other
+  network locations handed over by other apps open in ZYFT.
+
 ## [0.1.0] - 2026-12-06
 
 First public release.

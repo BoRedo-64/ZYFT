@@ -29,9 +29,11 @@ use tracing_subscriber::EnvFilter;
 pub const APP_ID: &str = "dev.zyft.Zyft";
 
 const USAGE: &str = "\
-Usage: zyft [--daemon] [PATH]
+Usage: zyft [--daemon] [PATH...]
 
-  PATH           Folder to open (default: start_dir from the config, or $HOME)
+  PATH           Folder(s) or URI(s) to open, one window each (default:
+                 start_dir from the config, or $HOME). A file opens its
+                 folder with the file selected.
   --daemon       Start a hidden resident instance so later windows open instantly
   -V, --version  Show the version
   -h, --help     Show this help
@@ -54,6 +56,9 @@ fn main() -> glib::ExitCode {
     // Validate options locally so errors and help print in the caller's terminal,
     // before anything is forwarded to a running instance.
     for arg in std::env::args_os().skip(1) {
+        if arg == "--" {
+            break; // everything after is a path
+        }
         match arg.to_str() {
             Some("--daemon") => {}
             Some("-h" | "--help") => {
@@ -154,15 +159,18 @@ fn main() -> glib::ExitCode {
 fn on_command_line(app: &gtk::Application, cmd: &gio::ApplicationCommandLine) -> glib::ExitCode {
     let received = Instant::now();
     let mut daemon = false;
-    let mut target: Option<gio::File> = None;
+    let mut targets: Vec<gio::File> = Vec::new();
+    let mut only_paths = false;
 
     for arg in cmd.arguments().iter().skip(1) {
-        if arg.to_str() == Some("--daemon") {
+        if !only_paths && arg == "--" {
+            only_paths = true;
+        } else if !only_paths && arg.to_str() == Some("--daemon") {
             daemon = true;
         } else {
             // Options were validated in `main`. Paths are resolved against
             // the caller's working directory, also when forwarded.
-            target = Some(cmd.create_file_for_arg(arg));
+            targets.push(cmd.create_file_for_arg(arg));
         }
     }
 
@@ -175,12 +183,9 @@ fn on_command_line(app: &gtk::Application, cmd: &gio::ApplicationCommandLine) ->
         return glib::ExitCode::SUCCESS;
     }
 
-    let location = target.unwrap_or_else(|| {
-        let dir = START_DIR
-            .with(|d| d.borrow().clone())
-            .unwrap_or_else(glib::home_dir);
-        gio::File::for_path(dir)
-    });
+    if targets.is_empty() {
+        targets.push(gio::File::for_path(default_dir()));
+    }
     let (start, kind) = if cmd.is_remote() {
         (received, window::StartKind::Warm)
     } else {
@@ -189,6 +194,35 @@ fn on_command_line(app: &gtk::Application, cmd: &gio::ApplicationCommandLine) ->
             window::StartKind::Cold,
         )
     };
-    window::ZyftWindow::open(app, location, start, kind);
+    for location in targets {
+        // A local file (not a folder): open its folder with it selected.
+        let is_file = location.is_native()
+            && !matches!(
+                location.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE),
+                gio::FileType::Directory | gio::FileType::Unknown
+            );
+        if is_file {
+            window::ZyftWindow::open_selecting(app, &location, start, kind);
+        } else {
+            window::ZyftWindow::open(app, location, start, kind);
+        }
+    }
     glib::ExitCode::SUCCESS
+}
+
+/// Folder for a window opened without a PATH: `start_dir` from the config
+/// if it is a folder, else `$HOME`.
+fn default_dir() -> std::path::PathBuf {
+    let home = glib::home_dir();
+    match START_DIR.with(|d| d.borrow().clone()) {
+        Some(dir) if dir.is_dir() => dir,
+        Some(dir) => {
+            tracing::warn!(
+                start_dir = %dir.display(),
+                "start_dir is not a folder; opening the home folder"
+            );
+            home
+        }
+        None => home,
+    }
 }

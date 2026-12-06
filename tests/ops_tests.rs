@@ -559,6 +559,33 @@ mod archives {
     }
 
     #[test]
+    fn names_that_look_like_options_or_includes_are_files() {
+        let tmp = TempDir::new().unwrap();
+        let d = tmp.path().join("d");
+        fs::create_dir(&d).unwrap();
+        // "@x.tar" must be stored as a file, not replaced by the entries of
+        // a real "x.tar" next to it; "--…" must not become an option.
+        fs::write(d.join("@x.tar"), "at-file").unwrap();
+        fs::write(d.join("x.tar"), "not an archive").unwrap();
+        fs::write(d.join("--use-compress-program=false"), "dash").unwrap();
+        let items = [
+            OsString::from("@x.tar"),
+            OsString::from("--use-compress-program=false"),
+        ];
+        let made = compress(&d, &items, "Archive", Format::TarGz, 0, &Control::new()).unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::rename(d.join(&made), out.join(&made)).unwrap();
+        let got = extract(&out.join(&made), None, &Control::new()).unwrap();
+        let root = out.join(got);
+        assert_eq!(fs::read_to_string(root.join("@x.tar")).unwrap(), "at-file");
+        assert_eq!(
+            fs::read_to_string(root.join("--use-compress-program=false")).unwrap(),
+            "dash"
+        );
+    }
+
+    #[test]
     fn cancelled_leaves_nothing() {
         let tmp = TempDir::new().unwrap();
         let d = tmp.path();

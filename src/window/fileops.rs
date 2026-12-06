@@ -1130,11 +1130,12 @@ impl ZyftWindow {
         else {
             return;
         };
-        crate::undo::record(if cut {
+        let op = if cut {
             crate::undo::Op::Moved(report.done.clone())
         } else {
             crate::undo::Op::Copied(report.done.clone())
-        });
+        };
+        crate::undo::record(op.with_replaced(report.replaced.clone()));
         errors.extend(report.errors);
         if from_clipboard && cut && errors.is_empty() && !report.cancelled {
             clipboard::clear_after_cut(&self.window.clipboard());

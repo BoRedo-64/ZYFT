@@ -88,13 +88,15 @@ resident process opens the window. Closing the last window keeps the daemon.
 ## Usage
 
 ```
-zyft [--daemon] [PATH]
+zyft [--daemon] [PATH...]
 zyft --version
 ```
 
-`PATH` defaults to `start_dir` from the config, else `$HOME`. Relative
-paths are resolved against the calling shell's folder, also when the daemon
-opens the window.
+`PATH` defaults to `start_dir` from the config (if that folder exists),
+else `$HOME`. Several paths open one window each; a file opens its folder
+with the file selected; URIs like `sftp://host/dir` work too. Use `--`
+before a path starting with `-`. Relative paths are resolved against the
+calling shell's folder, also when the daemon opens the window.
 
 | Key                             | Action                                    |
 |---------------------------------|-------------------------------------------|

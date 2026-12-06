@@ -148,6 +148,23 @@ impl ZyftWindow {
         tabs::Shell::open(app, location, start, kind);
     }
 
+    /// Opens a window at the folder holding `file`, with `file` selected
+    /// once the folder is listed (`zyft some/file.txt`, like Nautilus).
+    pub fn open_selecting(
+        app: &gtk::Application,
+        file: &gio::File,
+        start: Instant,
+        kind: StartKind,
+    ) {
+        let (Some(parent), Some(name)) = (file.parent(), file.basename()) else {
+            Self::open(app, file.clone(), start, kind);
+            return;
+        };
+        let tab = tabs::Shell::open(app, parent, start, kind);
+        tab.pending_focus
+            .replace(Some(PendingFocus::Child(name.into_os_string())));
+    }
+
     /// A new tab in `shell` at `location`. Listing starts with
     /// `start_listing` (after the window's first frame).
     fn new_tab(shell: &Rc<tabs::Shell>, location: gio::File) -> Rc<Self> {

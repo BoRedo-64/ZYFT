@@ -260,15 +260,9 @@ pub fn set_starred(files: &[gio::File], on: bool, on_error: impl Fn(String) + 's
     changed();
     let path = starred_file();
     glib::spawn_future_local(async move {
-        let result = gio::spawn_blocking(move || -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, text)?;
-            std::fs::rename(&tmp, &path)
-        })
-        .await;
+        let result =
+            gio::spawn_blocking(move || zyft::ops::files::write_atomic(&path, text.as_bytes()))
+                .await;
         if !matches!(result, Ok(Ok(()))) {
             on_error("Could not save starred files".to_owned());
         }

@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod batch;
 pub mod exec;
+pub mod files;
 pub mod props;
 pub mod trash;
 pub mod undo;

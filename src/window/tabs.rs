@@ -38,7 +38,12 @@ pub struct Shell {
 
 impl Shell {
     /// Opens a new window with one tab at `location` and presents it.
-    pub fn open(app: &gtk::Application, location: gio::File, start: Instant, kind: StartKind) {
+    pub fn open(
+        app: &gtk::Application,
+        location: gio::File,
+        start: Instant,
+        kind: StartKind,
+    ) -> Rc<ZyftWindow> {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("ZYFT")
@@ -109,6 +114,7 @@ impl Shell {
                 }
             }
         });
+        tab
     }
 
     /// Adds a tab at `location`, after the current one.

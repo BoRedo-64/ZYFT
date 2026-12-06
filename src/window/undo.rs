@@ -240,6 +240,32 @@ impl ZyftWindow {
                 }
                 // Not redoable: the archive would have to be made again.
             }
+            Op::Group(steps) => {
+                // Undo: last step first. Stop at the first step that fails,
+                // so e.g. a Replace's original is not restored onto a copy
+                // that is still there.
+                let order: Vec<&Op> = if is_undo {
+                    steps.iter().rev().collect()
+                } else {
+                    steps.iter().collect()
+                };
+                let mut kept = Vec::new();
+                for step in order {
+                    let part = Box::pin(self.perform(step.clone(), is_undo)).await;
+                    out.shown.extend(part.shown);
+                    out.errors.extend(part.errors);
+                    match part.keep {
+                        Some(k) if out.errors.is_empty() => kept.push(k),
+                        _ => break,
+                    }
+                }
+                if kept.len() == steps.len() {
+                    if is_undo {
+                        kept.reverse();
+                    }
+                    out.keep = Some(Op::Group(kept));
+                }
+            }
         }
         out
     }

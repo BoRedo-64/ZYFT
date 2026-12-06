@@ -281,6 +281,19 @@ fn read_position(pid: u32, path: &Path) -> Option<u64> {
     None
 }
 
+/// How a name in the folder is passed to `bsdtar -c`: names starting with
+/// `@` would be read as "add the entries of this archive", so they get a
+/// `./` prefix. (Names starting with `-` are already safe after `--`.)
+fn member_arg(name: &OsStr) -> OsString {
+    if name.as_encoded_bytes().first() == Some(&b'@') {
+        let mut arg = OsString::from("./");
+        arg.push(name);
+        arg
+    } else {
+        name.to_os_string()
+    }
+}
+
 /// Compresses `names` (in `dir`) into `dir/<name><ext>` (a free name).
 /// `entries` is the number of items inside, for progress (0 = unknown).
 pub fn compress(
@@ -304,7 +317,7 @@ pub fn compress(
         .arg("-f")
         .arg(&temp);
     cmd.arg("-C").arg(dir).arg("--");
-    cmd.args(names);
+    cmd.args(names.iter().map(|n| member_arg(n)));
     let result = run(cmd, ctl, None, None, |line| {
         if line.starts_with("a ") {
             ctl.update(|p| p.done_entries += 1);
