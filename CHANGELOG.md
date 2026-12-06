@@ -10,6 +10,8 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ### Added
 
+- `scripts/bench_vs_nautilus.sh`: compares ZYFT's RAM and CPU with
+  Nautilus', each in its own headless session.
 - A new app icon that follows the Omarchy theme: on Omarchy, `make install`
   adds it to the papercraft and arcade icon sets, so the dock and app
   launcher draw it in the current theme's colors and redraw it on every
@@ -17,6 +19,8 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ### Changed
 
+- The README's performance numbers are now relative to Nautilus, so they
+  hold on any machine, instead of timings from the development machine.
 - The window's see-through background follows Omarchy's window
   transparency, live: solid under Opaque, as see-through as Nautilus under
   Transparent (the default), and faded by Hyprland like every window under

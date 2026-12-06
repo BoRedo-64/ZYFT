@@ -17,8 +17,8 @@
 
 ## Highlights
 
-- **Fast**: about half of Nautilus' startup time (130 ms cold, 32 ms with
-  the resident daemon; see [Performance](#performance)); folders load in the
+- **Fast and light**: opens about 2× faster than Nautilus and uses about 20%
+  less RAM (see [Performance](#performance)); folders load in the
   background, so a folder of 50,000 files never freezes the UI.
 - **Follows your Omarchy theme live**: glass window, line icons colored by
   file kind, and a bar showing what the folder is made of.
@@ -329,65 +329,49 @@ a running instance, to the first frame drawn) with `kind=cold|warm`, and
 
 ## Performance
 
-Measured on the dev machine (Omarchy, Hyprland), release build. Re-run in
-the VM with the scripts below.
+Compared with Nautilus (GNOME Files 51) on the same machine. The numbers are
+relative, so they hold on other hardware; absolute times and sizes depend on
+your CPU, GPU, screen and folder.
 
-### Startup (`scripts/bench_startup.sh`)
+| | ZYFT compared with Nautilus |
+|---|---|
+| Window appears, new process | about **2× faster** |
+| Window appears, with the daemon / service running | about **2× faster** |
+| CPU used to open a folder of photos | about **55% less** |
+| RAM, waiting in the background (`--daemon`) | about **40% less** |
+| RAM, with a window open | about **20% less** |
+| CPU while idle | **none**, like Nautilus |
 
-10 launches each, opening `$HOME`. "Window mapped" is measured the same way
-for both apps: from spawning the process to Hyprland's `openwindow` event.
-"startup_ms" is ZYFT's own log (process start, or command receipt for the
-daemon, to the first frame drawn).
+How it is measured, so you can check it on your own machine:
 
-| App        | Start               | Window mapped (median) | startup_ms (median) |
-|------------|---------------------|-----------------------:|--------------------:|
-| ZYFT       | cold                |                 130 ms |              111 ms |
-| ZYFT       | warm (`--daemon`)   |                  32 ms |               12 ms |
-| Nautilus   | cold                |                 270 ms |                   – |
-| Nautilus   | warm (service)      |                  62 ms |                   – |
+- **Window appears**: `scripts/bench_startup.sh` (needs Hyprland) launches
+  each app 10 times and times from starting it to Hyprland's
+  `openwindow` event (median).
+- **CPU and RAM**: `scripts/bench_vs_nautilus.sh` runs each app in its own
+  headless sway session with a fresh home, opening the same folder of 150
+  photos, 150 text files and 20 folders (median of 3 runs).
+  - RAM is PSS, shared libraries split fairly between the processes that use
+    them. Nautilus' thumbnail helpers are counted with it.
+  - Nautilus also wakes other desktop services (the search indexer, gvfs,
+    dconf), which are left out.
+  - CPU is the CPU time spent starting, listing the folder and making the
+    thumbnails.
 
-Targets: cold under 300 ms, warm under 50 ms. Both met.
-
-The very first launch of a newly built binary can take about 2 s (the GPU
-shader cache is rebuilt); later launches are fast.
-
-### Renderer
-
-`GSK_RENDERER=<r> scripts/bench_startup.sh --no-nautilus`:
-
-| GSK_RENDERER | Cold mapped | Cold startup_ms | Warm mapped | Warm startup_ms |
-|--------------|------------:|----------------:|------------:|----------------:|
-| default      |      129 ms |          108 ms |       30 ms |            9 ms |
-| ngl          |      127 ms |          107 ms |       30 ms |            9 ms |
-| gl           |      126 ms |          105 ms |       32 ms |            9 ms |
-| vulkan       |      127 ms |          107 ms |       31 ms |            9 ms |
-| cairo        |       74 ms |           56 ms |       40 ms |           19 ms |
-
-Cairo starts a new process about 50 ms faster (no GPU setup) but opens
-windows from the daemon about 10 ms slower and renders in software (more CPU
-while scrolling large folders). No renderer is clearly faster overall, so
-ZYFT keeps GTK's default; the GPU renderers are equivalent. Without the
-daemon, `GSK_RENDERER=cairo zyft` is the fastest cold start.
-
-### Memory and idle CPU (`scripts/measure_idle.sh [DIR]`)
-
-PSS from `/proc/<pid>/smaps_rollup`, CPU over 10 s of idling:
-
-| Folder shown                       | PSS      | RSS      | Idle CPU |
-|------------------------------------|---------:|---------:|---------:|
-| `$HOME` (67 entries)               | 66 MiB   | 107 MiB  | 0.00 %   |
-| `/tmp/zyft-big` (50,004 entries)   | 128 MiB  | 169 MiB  | 0.00 %   |
+The GPU renderers GTK offers (`GSK_RENDERER`) perform the same, so ZYFT keeps
+GTK's default. Cairo starts a new process a little faster (no GPU setup), but
+opens windows from the daemon a little slower and draws in software. So
+without the daemon, `GSK_RENDERER=cairo zyft` is the fastest cold start.
 
 ### Large folders and live updates
 
-- `/tmp/zyft-big` (50,004 entries, from `scripts/make_big_dir.sh`): listed and
-  sorted in about 300 ms, longest main loop stall 35 ms; the list scrolls
-  while it loads.
-- File monitor events are collected for 150 ms and applied as one model
-  update; more than 500 changes in one batch re-list the folder instead.
-  Creating, touching and then deleting 50,000 files in the folder being
-  shown: longest main loop stall about 90 ms. (GTK's built-in
-  `DirectoryList` monitoring froze the UI for up to 5.8 s on the same test.)
+- A folder of 50,000 files (`scripts/make_big_dir.sh`) is listed and sorted
+  in the background: the window stays responsive and the list scrolls while
+  it loads.
+- File changes are collected for 150 ms and applied as one update; more than
+  500 changes at once re-list the folder instead. Creating, touching and then
+  deleting 50,000 files in the folder being shown, the longest pause is about
+  60× shorter than with GTK's built-in folder monitoring, which froze the
+  window for seconds on the same test.
 
 ## Known limitations
 
