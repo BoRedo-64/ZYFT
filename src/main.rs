@@ -31,9 +31,10 @@ pub const APP_ID: &str = "dev.zyft.Zyft";
 const USAGE: &str = "\
 Usage: zyft [--daemon] [PATH]
 
-  PATH        Folder to open (default: start_dir from the config, or $HOME)
-  --daemon    Start a hidden resident instance so later windows open instantly
-  -h, --help  Show this help
+  PATH           Folder to open (default: start_dir from the config, or $HOME)
+  --daemon       Start a hidden resident instance so later windows open instantly
+  -V, --version  Show the version
+  -h, --help     Show this help
 ";
 
 /// Taken as the very first thing in `main`, used for the cold `startup_ms`.
@@ -57,6 +58,10 @@ fn main() -> glib::ExitCode {
             Some("--daemon") => {}
             Some("-h" | "--help") => {
                 print!("{USAGE}");
+                return glib::ExitCode::SUCCESS;
+            }
+            Some("-V" | "--version") => {
+                println!("zyft {}", env!("CARGO_PKG_VERSION"));
                 return glib::ExitCode::SUCCESS;
             }
             Some(opt) if opt.starts_with('-') && opt.len() > 1 => {

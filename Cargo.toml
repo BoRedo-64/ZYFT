@@ -3,6 +3,13 @@ name = "zyft"
 version = "0.1.0"
 edition = "2021"
 description = "Fast, lightweight GTK4 file manager for Omarchy"
+authors = ["BoRedo-64"]
+license = "MIT"
+repository = "https://github.com/BoRedo-64/ZYFT"
+readme = "README.md"
+keywords = ["file-manager", "gtk4", "hyprland", "omarchy", "linux"]
+categories = ["filesystem", "gui"]
+exclude = ["docs/", "scripts/", ".github/"]
 
 [dependencies]
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
