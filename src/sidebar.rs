@@ -1,10 +1,12 @@
-//! Sidebar: places (Recent, Starred, Home, XDG folders, Trash), bookmarks,
-//! and devices (the filesystem, mounted drives with Eject, unmounted
-//! volumes). Rows accept dropped files; right click opens a menu.
+//! Sidebar: places (Recent, Starred, Home, XDG folders), bookmarks, and
+//! devices (the filesystem, mounted drives with Eject, unmounted volumes)
+//! in a scrolling list, with Trash pinned at the bottom under the collapse
+//! arrow. Collapsed, only the icons show. Rows accept dropped files; right
+//! click opens a menu.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -13,6 +15,30 @@ use crate::places::{self, Device};
 
 /// Location of the Starred view (not a real GIO scheme).
 pub const STARRED_URI: &str = "starred:///";
+
+/// Section of the entries pinned at the bottom (Trash).
+const BOTTOM: u8 = 3;
+/// Width of the sidebar: collapsed (icons only), and at least when expanded.
+const COLLAPSED_WIDTH: i32 = 52;
+const MIN_WIDTH: i32 = 160;
+/// Expanded width of a sidebar that has not been resized.
+const DEFAULT_WIDTH: i32 = 180;
+
+thread_local! {
+    /// Collapsed or not: the same in every window, saved in the config.
+    static COLLAPSED: Cell<bool> = const { Cell::new(false) };
+    /// Every sidebar, so collapsing one collapses all.
+    static SIDEBARS: RefCell<Vec<Weak<Inner>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The collapsed state new sidebars start with (from the config).
+pub fn set_collapsed(collapsed: bool) {
+    COLLAPSED.with(|c| c.set(collapsed));
+}
+
+fn collapsed() -> bool {
+    COLLAPSED.with(Cell::get)
+}
 
 /// What the sidebar asks of its tab.
 pub struct Callbacks {
@@ -43,7 +69,21 @@ struct Entry {
 }
 
 struct Inner {
+    /// The scrolling places, bookmarks and devices.
     list: gtk::ListBox,
+    /// Pinned at the bottom: Trash.
+    bottom: gtk::ListBox,
+    root: gtk::Box,
+    toggle: gtk::Button,
+    toggle_icon: gtk::Image,
+    /// "Collapse", next to the arrow while expanded.
+    toggle_label: gtk::Label,
+    /// The paned the sidebar is in, sized when collapsing.
+    paned: RefCell<Option<glib::WeakRef<gtk::Paned>>>,
+    /// Width to restore when expanding again.
+    expanded_width: Cell<i32>,
+    /// Set while the sidebar moves the paned itself.
+    resizing: Cell<bool>,
     entries: RefCell<Vec<Entry>>,
     /// The tab's location; its place (if any) is highlighted.
     current: RefCell<Option<gio::File>>,
@@ -52,7 +92,7 @@ struct Inner {
 }
 
 pub struct Sidebar {
-    widget: gtk::ScrolledWindow,
+    widget: gtk::Box,
     inner: Rc<Inner>,
     handler: Cell<Option<glib::SignalHandlerId>>,
 }
@@ -68,8 +108,6 @@ impl Drop for Sidebar {
 impl Sidebar {
     pub fn new(callbacks: Callbacks) -> Self {
         let list = gtk::ListBox::new();
-        list.add_css_class("navigation-sidebar");
-        list.set_selection_mode(gtk::SelectionMode::Single);
         list.set_header_func(|row, before| {
             let new_section = before.is_some_and(|b| b.widget_name() != row.widget_name());
             if new_section {
@@ -80,37 +118,79 @@ impl Sidebar {
                 row.set_header(None::<&gtk::Widget>);
             }
         });
+        let bottom = gtk::ListBox::new();
+        for l in [&list, &bottom] {
+            l.add_css_class("navigation-sidebar");
+            l.set_selection_mode(gtk::SelectionMode::Single);
+        }
+        let scrolled = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&list)
+            .vexpand(true)
+            .build();
+        // Laid out like a row: the arrow in the icon column, then its name.
+        let toggle_icon = gtk::Image::from_icon_name("pan-start-symbolic");
+        let toggle_label = gtk::Label::builder().label("Collapse").xalign(0.0).build();
+        let toggle_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        toggle_box.append(&toggle_icon);
+        toggle_box.append(&toggle_label);
+        let toggle = gtk::Button::builder().child(&toggle_box).build();
+        toggle.add_css_class("flat");
+        toggle.add_css_class("zyft-sidebar-toggle");
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.add_css_class("zyft-sidebar");
+        root.append(&scrolled);
+        root.append(&toggle);
+        root.append(&bottom);
+
         let inner = Rc::new(Inner {
             list: list.clone(),
+            bottom: bottom.clone(),
+            root: root.clone(),
+            toggle: toggle.clone(),
+            toggle_icon,
+            toggle_label,
+            paned: RefCell::default(),
+            expanded_width: Cell::new(DEFAULT_WIDTH),
+            resizing: Cell::new(false),
             entries: RefCell::default(),
             current: RefCell::default(),
             syncing: Cell::new(false),
             callbacks,
         });
         inner.rebuild();
-
-        let weak = Rc::downgrade(&inner);
-        list.connect_row_activated(move |_, row| {
-            if let Some(inner) = weak.upgrade() {
-                inner.activate(row.index());
-            }
+        SIDEBARS.with(|all| {
+            let mut all = all.borrow_mut();
+            all.retain(|w| w.strong_count() > 0);
+            all.push(Rc::downgrade(&inner));
         });
 
-        // GTK selects a row when it gets keyboard focus (e.g. when focus
-        // falls out of the file list). Put the highlight back.
-        let weak = Rc::downgrade(&inner);
-        list.connect_row_selected(move |_, _| {
-            let Some(inner) = weak.upgrade() else { return };
-            if inner.syncing.get() {
-                return;
-            }
+        for l in [&list, &bottom] {
             let weak = Rc::downgrade(&inner);
-            glib::idle_add_local_once(move || {
+            l.connect_row_activated(move |_, row| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.sync_highlight();
+                    inner.activate(inner.row_index(row));
                 }
             });
-        });
+
+            // GTK selects a row when it gets keyboard focus (e.g. when focus
+            // falls out of the file list). Put the highlight back.
+            let weak = Rc::downgrade(&inner);
+            l.connect_row_selected(move |_, _| {
+                let Some(inner) = weak.upgrade() else { return };
+                if inner.syncing.get() {
+                    return;
+                }
+                let weak = Rc::downgrade(&inner);
+                glib::idle_add_local_once(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.sync_highlight();
+                    }
+                });
+            });
+        }
+
+        toggle.set_action_name(Some("win.toggle-sidebar"));
 
         inner.install_menu();
         inner.install_drop_to_bookmark();
@@ -122,20 +202,37 @@ impl Sidebar {
             }
         });
 
-        let widget = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(&list)
-            .width_request(160)
-            .build();
-
         Self {
-            widget,
+            widget: root,
             inner,
             handler: Cell::new(Some(handler)),
         }
     }
 
-    pub fn widget(&self) -> &gtk::ScrolledWindow {
+    /// Puts the sidebar in `paned` (its start child), which it resizes when
+    /// collapsing. Dragging a collapsed sidebar wider expands it.
+    pub fn attach(&self, paned: &gtk::Paned) {
+        self.inner.paned.replace(Some(paned.downgrade()));
+        let weak = Rc::downgrade(&self.inner);
+        paned.connect_position_notify(move |paned| {
+            let Some(inner) = weak.upgrade() else { return };
+            if inner.resizing.get() {
+                return;
+            }
+            if collapsed() && paned.position() > COLLAPSED_WIDTH + 40 {
+                inner.expanded_width.set(paned.position().max(MIN_WIDTH));
+                inner.set_collapsed_everywhere(false);
+            }
+        });
+        self.inner.apply_collapsed();
+    }
+
+    /// Collapses the sidebars to their icons, or expands them.
+    pub fn toggle_collapsed(&self) {
+        self.inner.set_collapsed_everywhere(!collapsed());
+    }
+
+    pub fn widget(&self) -> &gtk::Box {
         &self.widget
     }
 
@@ -150,15 +247,139 @@ impl Inner {
     fn rebuild(self: &Rc<Self>) {
         let entries = entries();
         self.syncing.set(true);
-        while let Some(row) = self.list.row_at_index(0) {
-            self.list.remove(&row);
+        for list in [&self.list, &self.bottom] {
+            while let Some(row) = list.row_at_index(0) {
+                list.remove(&row);
+            }
         }
         for entry in &entries {
-            self.list.append(&self.make_row(entry));
+            let list = if entry.section == BOTTOM {
+                &self.bottom
+            } else {
+                &self.list
+            };
+            list.append(&self.make_row(entry));
         }
         self.entries.replace(entries);
         self.syncing.set(false);
+        self.apply_rows();
         self.sync_highlight();
+    }
+
+    /// Number of rows in the scrolling list; the bottom rows come after.
+    fn main_count(&self) -> i32 {
+        let n = self
+            .entries
+            .borrow()
+            .iter()
+            .filter(|e| e.section != BOTTOM)
+            .count();
+        i32::try_from(n).unwrap_or(i32::MAX)
+    }
+
+    /// Index of the entry `row` shows.
+    fn row_index(&self, row: &gtk::ListBoxRow) -> i32 {
+        if row.parent().as_ref() == Some(self.bottom.upcast_ref()) {
+            self.main_count() + row.index()
+        } else {
+            row.index()
+        }
+    }
+
+    /// The row showing the entry at `index`.
+    fn row_at(&self, index: i32) -> Option<gtk::ListBoxRow> {
+        let n = self.main_count();
+        if index < n {
+            self.list.row_at_index(index)
+        } else {
+            self.bottom.row_at_index(index - n)
+        }
+    }
+
+    fn set_collapsed_everywhere(self: &Rc<Self>, value: bool) {
+        set_collapsed(value);
+        let weak = Rc::downgrade(self);
+        crate::config::schedule_save("sidebar_collapsed", value.to_string(), move |msg| {
+            if let Some(inner) = weak.upgrade() {
+                (inner.callbacks.error)(msg);
+            }
+        });
+        let all: Vec<Rc<Inner>> =
+            SIDEBARS.with(|all| all.borrow().iter().filter_map(Weak::upgrade).collect());
+        for inner in all {
+            inner.apply_collapsed();
+        }
+    }
+
+    /// Shows the sidebar collapsed or expanded, as the shared state says.
+    fn apply_collapsed(&self) {
+        let c = collapsed();
+        if c {
+            self.root.add_css_class("collapsed");
+        } else {
+            self.root.remove_css_class("collapsed");
+        }
+        self.root
+            .set_width_request(if c { COLLAPSED_WIDTH } else { MIN_WIDTH });
+        self.toggle_icon.set_icon_name(Some(if c {
+            "pan-end-symbolic"
+        } else {
+            "pan-start-symbolic"
+        }));
+        self.toggle_label.set_visible(!c);
+        self.toggle.set_tooltip_text(Some(if c {
+            "Expand Sidebar"
+        } else {
+            "Collapse Sidebar"
+        }));
+        self.toggle.set_halign(if c {
+            gtk::Align::Center
+        } else {
+            gtk::Align::Fill
+        });
+        self.apply_rows();
+        let paned = self.paned.borrow().as_ref().and_then(|w| w.upgrade());
+        if let Some(paned) = paned {
+            self.resizing.set(true);
+            if c {
+                if paned.position() > COLLAPSED_WIDTH + 40 {
+                    self.expanded_width.set(paned.position());
+                }
+                paned.set_position(COLLAPSED_WIDTH);
+            } else if paned.position() < MIN_WIDTH {
+                paned.set_position(self.expanded_width.get());
+            }
+            self.resizing.set(false);
+        }
+    }
+
+    /// Collapsed rows show only their icon, centered, with the name as
+    /// tooltip; expanded rows show the name and the location as tooltip.
+    fn apply_rows(&self) {
+        let c = collapsed();
+        let entries = self.entries.borrow();
+        for (i, entry) in entries.iter().enumerate() {
+            let Some(row) = i32::try_from(i).ok().and_then(|i| self.row_at(i)) else {
+                continue;
+            };
+            let Some(row_box) = row.child() else { continue };
+            row_box.set_halign(if c {
+                gtk::Align::Center
+            } else {
+                gtk::Align::Fill
+            });
+            let mut child = row_box.first_child().and_then(|icon| icon.next_sibling());
+            while let Some(widget) = child {
+                widget.set_visible(!c);
+                child = widget.next_sibling();
+            }
+            let tooltip = match (&entry.file, c) {
+                (Some(file), false) => Some(file.parse_name().to_string()),
+                (None, false) => None,
+                (_, true) => Some(entry.label.clone()),
+            };
+            row.set_tooltip_text(tooltip.as_deref());
+        }
     }
 
     fn make_row(self: &Rc<Self>, entry: &Entry) -> gtk::ListBoxRow {
@@ -193,9 +414,6 @@ impl Inner {
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&row_box));
         row.set_widget_name(&format!("section-{}", entry.section));
-        if let Some(file) = &entry.file {
-            row.set_tooltip_text(Some(&file.parse_name()));
-        }
 
         // Drop files on a place: copy/move into it (trash for Trash).
         if let Some(dest) = entry.file.clone().filter(|f| !is_virtual(f)) {
@@ -314,12 +532,16 @@ impl Inner {
                 .position(|e| e.file.as_ref().is_some_and(|f| f.equal(&loc)))
         });
         self.syncing.set(true);
-        match index
+        let row = index
             .and_then(|i| i32::try_from(i).ok())
-            .and_then(|i| self.list.row_at_index(i))
-        {
-            Some(row) => self.list.select_row(Some(&row)),
-            None => self.list.unselect_all(),
+            .and_then(|i| self.row_at(i));
+        for list in [&self.list, &self.bottom] {
+            match &row {
+                Some(row) if row.parent().as_ref() == Some(list.upcast_ref()) => {
+                    list.select_row(Some(row));
+                }
+                _ => list.unselect_all(),
+            }
         }
         self.syncing.set(false);
     }
@@ -438,21 +660,25 @@ impl Inner {
             });
             group.add_action(&action);
         }
-        self.list.insert_action_group("sidebar", Some(&group));
+        self.root.insert_action_group("sidebar", Some(&group));
 
-        let click = gtk::GestureClick::builder()
-            .button(gdk::BUTTON_SECONDARY)
-            .build();
-        let weak = Rc::downgrade(self);
-        click.connect_pressed(move |gesture, _, x, y| {
-            let Some(inner) = weak.upgrade() else { return };
-            let Some(row) = inner.list.row_at_y(y as i32) else {
-                return;
-            };
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            inner.show_menu(row.index(), x, y);
-        });
-        self.list.add_controller(click);
+        for list in [&self.list, &self.bottom] {
+            let click = gtk::GestureClick::builder()
+                .button(gdk::BUTTON_SECONDARY)
+                .build();
+            let (weak, l) = (Rc::downgrade(self), list.downgrade());
+            click.connect_pressed(move |gesture, _, x, y| {
+                let (Some(inner), Some(list)) = (weak.upgrade(), l.upgrade()) else {
+                    return;
+                };
+                let Some(row) = list.row_at_y(y as i32) else {
+                    return;
+                };
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                inner.show_menu(inner.row_index(&row), x, y);
+            });
+            list.add_controller(click);
+        }
     }
 
     /// Right-click menu for the row at `index`, pointing at (x, y).
@@ -500,11 +726,11 @@ impl Inner {
         popover.set_halign(gtk::Align::Start);
         // Parented to the row (not the list inside the scrolled window, where
         // GTK sized the menu too short and made it scroll).
-        let Some(row) = self.list.row_at_index(index) else {
+        let Some(row) = self.row_at(index) else {
             return;
         };
-        let at = self
-            .list
+        let Some(list) = row.parent() else { return };
+        let at = list
             .compute_point(&row, &gtk::graphene::Point::new(x as f32, y as f32))
             .unwrap_or_else(|| gtk::graphene::Point::new(x as f32, y as f32));
         popover.set_parent(&row);
@@ -622,11 +848,6 @@ fn entries() -> Vec<Entry> {
             "folder-videos-symbolic",
             gio::File::for_path(xdg(glib::UserDirectory::Videos, "Videos")),
         ),
-        place(
-            "Trash",
-            "user-trash-symbolic",
-            gio::File::for_uri("trash:///"),
-        ),
     ];
     for (i, b) in places::bookmarks().into_iter().enumerate() {
         let file = gio::File::for_uri(&b.uri);
@@ -680,5 +901,13 @@ fn entries() -> Vec<Entry> {
             }),
         }
     }
+    out.push(Entry {
+        section: BOTTOM,
+        ..place(
+            "Trash",
+            "user-trash-symbolic",
+            gio::File::for_uri("trash:///"),
+        )
+    });
     out
 }

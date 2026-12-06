@@ -8,6 +8,21 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Added
+
+- The sidebar collapses to its icons with "Collapse" above Trash (or F9).
+  Collapsed, the names show as tooltips, the current place is its icon in
+  the accent color and a hovered one a darker shade of it, without
+  backgrounds. The state is the same in every
+  window and saved (`sidebar_collapsed`); dragging a collapsed sidebar wider
+  expands it.
+
+### Changed
+
+- Trash is pinned at the bottom of the sidebar.
+- The status bar (item count, composition bar, selection) sits under the
+  file view, next to the sidebar, which now runs the full window height.
+
 ## [0.1.2] - 2026-12-06
 
 ### Added

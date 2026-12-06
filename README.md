@@ -105,6 +105,7 @@ calling shell's folder, also when the daemon opens the window.
 | Alt+Left / mouse back           | Back                                      |
 | Alt+Right / mouse forward       | Forward                                   |
 | F5 / Ctrl+R                     | Reload the folder                         |
+| F9                              | Collapse the sidebar to icons, or expand  |
 | Ctrl+L                          | Edit the location as text                 |
 | Ctrl+H                          | Show / hide hidden files                  |
 | Ctrl+F                          | Search this folder and its subfolders     |
@@ -139,10 +140,15 @@ calling shell's folder, also when the daemon opens the window.
 | Right click / Menu / Shift+F10  | Context menu                              |
 | Typing letters                  | Jump to the first name starting with them |
 
-The sidebar has Recent, Starred, the standard folders, Trash, your
-bookmarks (`~/.config/gtk-3.0/bookmarks`, shared with Nautilus and GTK file
-choosers), Computer and mounted drives (with an Eject button; unmounted
-volumes mount on click). Drop files on a place to move/copy them there (on
+The sidebar has Recent, Starred, the standard folders, your bookmarks
+(`~/.config/gtk-3.0/bookmarks`, shared with Nautilus and GTK file choosers),
+Computer and mounted drives (with an Eject button; unmounted volumes mount
+on click), and Trash pinned at the bottom. Collapse (the arrow above
+Trash, or F9) shrinks it to its icons, with the names as tooltips: the
+current place is its icon in the accent color and a hovered one a darker
+shade of it, without backgrounds. It stays that way in every window and is
+saved.
+Dragging a collapsed sidebar wider expands it. Drop files on a place to move/copy them there (on
 Trash: move to the Trash); drop a folder on empty sidebar space to bookmark
 it. Drag a bookmark onto another one to move it to that place. Right click
 a place for Open in New Tab / Window, Rename… and Remove from Bookmarks (on
@@ -304,6 +310,7 @@ GTK theme and full-color icons. The look adds about 5 ms to a cold start.
 
 ```toml
 show_hidden = false            # Ctrl+H toggles and saves this
+sidebar_collapsed = false      # icons only; F9 or the sidebar arrow saves this
 start_dir = "~/Documents"      # folder for `zyft` without PATH
 view = "list"                  # "list" or "grid" (icons); saved on change
 list_zoom = 0                  # 0..4, saved on change

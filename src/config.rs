@@ -17,6 +17,8 @@ use crate::view::list::{ViewMode, DEFAULT_GRID_ZOOM, DEFAULT_LIST_ZOOM, MAX_ZOOM
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
     pub show_hidden: bool,
+    /// Sidebar collapsed to its icons (the arrow above Trash).
+    pub sidebar_collapsed: bool,
     /// Folder for windows opened without a PATH. `~` is expanded.
     pub start_dir: Option<PathBuf>,
     /// `view = "list"` or `"grid"`.
@@ -182,6 +184,13 @@ fn parse_with_home(text: &str, home: &std::path::Path) -> (Config, Vec<String>) 
                 Value::Bool(b) => config.show_hidden = b,
                 _ => warnings.push(format!(
                     "line {}: show_hidden must be true or false, got {raw}",
+                    n + 1
+                )),
+            },
+            "sidebar_collapsed" => match parse_value(raw) {
+                Value::Bool(b) => config.sidebar_collapsed = b,
+                _ => warnings.push(format!(
+                    "line {}: sidebar_collapsed must be true or false, got {raw}",
                     n + 1
                 )),
             },
@@ -458,6 +467,9 @@ mod tests {
     #[test]
     fn parses_show_hidden() {
         assert!(parse("show_hidden = true").0.show_hidden);
+        assert!(parse("sidebar_collapsed = true").0.sidebar_collapsed);
+        assert!(!parse("sidebar_collapsed = false").0.sidebar_collapsed);
+        assert_eq!(parse("sidebar_collapsed = 1").1.len(), 1);
         assert!(
             parse("  show_hidden=true   # trailing comment")
                 .0

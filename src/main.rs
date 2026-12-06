@@ -96,6 +96,7 @@ fn main() -> glib::ExitCode {
         app.add_action(&show_hidden);
         config::set_view_prefs(config.view_prefs());
         config::set_columns(config.columns.clone().unwrap_or_default());
+        sidebar::set_collapsed(config.sidebar_collapsed);
         theme::install(config.look);
         // The logo (installed by `make install` into the hicolor theme).
         gtk::Window::set_default_icon_name(APP_ID);
@@ -108,6 +109,7 @@ fn main() -> glib::ExitCode {
         // Backspace for "up" lives on the file list only (see window.rs).
         app.set_accels_for_action("win.up", &["<Alt>Up"]);
         app.set_accels_for_action("win.refresh", &["F5", "<Control>r"]);
+        app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
 
         // File operations. Text entries handle these keys first, so Ctrl+C
         // in the path or rename entry still copies text.

@@ -333,17 +333,6 @@ impl ZyftWindow {
         let model = FileModel::new(list.column_view.sorter(), config::show_hidden_state(app));
         list.set_model(&model.selection);
 
-        let paned = gtk::Paned::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .start_child(sidebar.widget())
-            .end_child(&list.widget)
-            .resize_start_child(false)
-            .shrink_start_child(false)
-            .shrink_end_child(false)
-            .position(180)
-            .vexpand(true)
-            .build();
-
         // Status bar: item count | notice | selection size.
         let item_count = gtk::Label::builder().label("0 items").xalign(0.0).build();
         let notice = gtk::Label::builder()
@@ -368,14 +357,32 @@ impl ZyftWindow {
         status_bar.append(&ops.status_widgets);
         status_bar.append(&selection_info);
 
+        // The status bar sits under the file view, next to the sidebar
+        // (which runs the full height).
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list.widget.set_vexpand(true);
+        content.append(&list.widget);
+        let status_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+        status_sep.add_css_class("zyft-status-sep");
+        content.append(&status_sep);
+        status_bar.add_css_class("zyft-status");
+        content.append(&status_bar);
+
+        let paned = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(sidebar.widget())
+            .end_child(&content)
+            .resize_start_child(false)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .position(180)
+            .vexpand(true)
+            .build();
+        sidebar.attach(&paned);
+
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&search.bar);
         root.append(&paned);
-        let status_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
-        status_sep.add_css_class("zyft-status-sep");
-        root.append(&status_sep);
-        status_bar.add_css_class("zyft-status");
-        root.append(&status_bar);
         root.set_hexpand(true);
         root.set_vexpand(true);
         let page = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -1107,6 +1114,16 @@ impl ZyftWindow {
             }
         });
         self.add_action(&refresh);
+
+        // F9 or the arrow above Trash: sidebar collapsed to icons or not.
+        let toggle_sidebar = gio::SimpleAction::new("toggle-sidebar", None);
+        let weak = Rc::downgrade(self);
+        toggle_sidebar.connect_activate(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.sidebar.toggle_collapsed();
+            }
+        });
+        self.add_action(&toggle_sidebar);
 
         let edit_location = gio::SimpleAction::new("edit-location", None);
         let weak = Rc::downgrade(self);
