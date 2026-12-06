@@ -2,8 +2,9 @@
 //! Omarchy theme (`~/.local/state/omarchy/current/theme/colors.toml`) and
 //! follow theme changes live, without a restart.
 //!
-//! - Glass: the main window is see-through (Hyprland blurs the wallpaper
-//!   behind it), with a faint glow of the theme's accent in the corner.
+//! - Glass: the main window follows Omarchy's window transparency (Opaque,
+//!   Transparent or Glassy, live), with a faint glow of the theme's accent
+//!   in the corner.
 //! - The palette becomes a map of the folder: line icons colored by kind
 //!   (folders in the accent, images magenta, video red, audio green,
 //!   archives orange, code cyan, documents yellow, programs bright green).
@@ -11,7 +12,7 @@
 //!   are soft accent pills; everything else stays out of the way.
 //!
 //! `theme = "system"` in the config turns all of it off (plain GTK theme);
-//! `glass = false` keeps the window opaque; `icons = "color"` keeps the
+//! `glass = false` keeps the window opaque whatever Omarchy's mode; `icons = "color"` keeps the
 //! icon theme's full-color icons.
 
 use std::cell::{Cell, RefCell};
@@ -316,8 +317,33 @@ fn is_hex_color(v: &str) -> bool {
     matches!(hex.len(), 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// The stylesheet for `palette`.
-pub fn css(p: &Palette, glass: bool) -> String {
+/// Omarchy's window transparency (`omarchy-hyprland-window-transparency`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transparency {
+    /// Every window solid.
+    Opaque,
+    /// The default: file managers such as Nautilus barely see-through.
+    Transparent,
+    /// Hyprland fades every window itself (and blurs behind it).
+    Glassy,
+}
+
+impl Transparency {
+    /// The mode from the toggle files Omarchy keeps in `toggles_dir`.
+    fn read(toggles_dir: &std::path::Path) -> Self {
+        if toggles_dir.join("window-opaque.lua").exists() {
+            Transparency::Opaque
+        } else if toggles_dir.join("window-glassy.lua").exists() {
+            Transparency::Glassy
+        } else {
+            Transparency::Transparent
+        }
+    }
+}
+
+/// The stylesheet for `palette`. `glass` is Omarchy's window transparency,
+/// or None for an opaque window (`glass = false`).
+pub fn css(p: &Palette, glass: Option<Transparency>) -> String {
     let c = |name: &str, fb: &[&str]| p.get(name, fb);
     let colors = [
         ("zy_bg", c("background", &[])),
@@ -379,15 +405,16 @@ pub fn css(p: &Palette, glass: bool) -> String {
 @define-color borders alpha(@zy_fg, 0.08);
 ",
     );
-    // Light backgrounds need more cover to keep text readable over a dark
-    // wallpaper.
-    let window_bg = match (glass, p.dark) {
-        (false, _) => "@zy_bg",
-        (true, true) => "alpha(@zy_bg, 0.80)",
-        (true, false) => "alpha(@zy_bg, 0.90)",
+    // Transparent matches the opacity Omarchy gives Nautilus and Folio
+    // (focused, then unfocused). Under Glassy, Hyprland already fades the
+    // whole window like every other one, so the background stays solid.
+    let (window_bg, backdrop_bg) = match glass {
+        Some(Transparency::Transparent) => ("alpha(@zy_bg, 0.985)", "alpha(@zy_bg, 0.96)"),
+        _ => ("@zy_bg", "@zy_bg"),
     };
     out.push_str(&format!(
         "window {{ background-color: @zy_bg; color: @zy_fg; }}
+window.zyft:backdrop {{ background-color: {backdrop_bg}; }}
 window.zyft {{
   background-color: {window_bg};
   background-image:
@@ -564,6 +591,9 @@ thread_local! {
     static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     static MONITOR: RefCell<Option<gio::FileMonitor>> = const { RefCell::new(None) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
+    static PALETTE: RefCell<Option<Palette>> = const { RefCell::new(None) };
+    static TRANSPARENCY: Cell<Transparency> = const { Cell::new(Transparency::Transparent) };
+    static TOGGLES_MONITOR: RefCell<Option<gio::FileMonitor>> = const { RefCell::new(None) };
 }
 
 /// True while the Omarchy palette is applied.
@@ -585,6 +615,14 @@ fn current_dir() -> PathBuf {
     state.join("omarchy/current")
 }
 
+/// Where Omarchy keeps the Hyprland toggles, window transparency among them.
+fn toggles_dir() -> PathBuf {
+    current_dir()
+        .parent()
+        .map(|omarchy| omarchy.join("toggles/hypr"))
+        .unwrap_or_default()
+}
+
 fn colors_paths() -> [PathBuf; 2] {
     [
         current_dir().join("theme/colors.toml"),
@@ -601,6 +639,7 @@ pub fn install(settings: Settings) {
     if !settings.omarchy {
         return;
     }
+    TRANSPARENCY.with(|t| t.set(Transparency::read(&toggles_dir())));
     let palette = colors_paths()
         .iter()
         .find_map(|p| std::fs::read_to_string(p).ok())
@@ -616,7 +655,12 @@ fn apply(palette: &Palette) {
     let Some(display) = gdk::Display::default() else {
         return;
     };
-    let css = css(palette, SETTINGS.with(Cell::get).glass);
+    let glass = SETTINGS
+        .with(Cell::get)
+        .glass
+        .then(|| TRANSPARENCY.with(Cell::get));
+    let css = css(palette, glass);
+    PALETTE.with(|p| p.replace(Some(palette.clone())));
     PROVIDER.with(|cell| {
         let mut cell = cell.borrow_mut();
         let provider = cell.get_or_insert_with(|| {
@@ -671,6 +715,35 @@ fn watch() {
         }
     });
     MONITOR.with(|m| m.replace(Some(monitor)));
+    watch_transparency();
+}
+
+/// Watches Omarchy's toggles: switching the window transparency adds or
+/// removes a `window-*.lua` file there, and ZYFT restyles to match.
+fn watch_transparency() {
+    if !SETTINGS.with(Cell::get).glass {
+        return;
+    }
+    let dir = gio::File::for_path(toggles_dir());
+    let monitor =
+        match dir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!("not watching Omarchy's transparency: {}", e.message());
+                return;
+            }
+        };
+    monitor.connect_changed(|_, _, _, _| {
+        let mode = Transparency::read(&toggles_dir());
+        if TRANSPARENCY.with(|t| t.replace(mode)) == mode {
+            return;
+        }
+        tracing::info!("Omarchy window transparency changed: {mode:?}");
+        if let Some(palette) = PALETTE.with(|p| p.borrow().clone()) {
+            apply(&palette);
+        }
+    });
+    TOGGLES_MONITOR.with(|m| m.replace(Some(monitor)));
 }
 
 fn reload() {
@@ -718,13 +791,35 @@ bogus = "not a color"
 
     #[test]
     fn css_defines_every_color() {
-        let css = css(&Palette::parse(SAMPLE).unwrap(), true);
+        let p = Palette::parse(SAMPLE).unwrap();
+        let css = css(&p, Some(Transparency::Transparent));
         for name in ["zy_bg", "zy_accent", "zy_cyan", "zy_bright_green"] {
             assert!(css.contains(&format!("@define-color {name} #")), "{name}");
         }
-        assert!(css.contains("alpha(@zy_bg, 0.80)"));
-        let solid = super::css(&Palette::parse(SAMPLE).unwrap(), false);
-        assert!(!solid.contains("alpha(@zy_bg, 0.80)"));
+        assert!(css.contains("alpha(@zy_bg, 0.985)"));
+        assert!(css.contains("alpha(@zy_bg, 0.96)"));
+        for solid in [None, Some(Transparency::Opaque), Some(Transparency::Glassy)] {
+            assert!(
+                !super::css(&p, solid).contains("alpha(@zy_bg, 0.9"),
+                "{solid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_transparency() {
+        let dir = std::env::temp_dir().join(format!("zyft-toggles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Transparency::read(&dir), Transparency::Transparent);
+        std::fs::write(dir.join("window-glassy.lua"), "").unwrap();
+        assert_eq!(Transparency::read(&dir), Transparency::Glassy);
+        std::fs::write(dir.join("window-opaque.lua"), "").unwrap();
+        assert_eq!(Transparency::read(&dir), Transparency::Opaque);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            Transparency::read(&dir.join("missing")),
+            Transparency::Transparent
+        );
     }
 
     #[test]

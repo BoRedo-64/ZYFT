@@ -251,9 +251,10 @@ On Omarchy, ZYFT takes its colors from the current theme
 within a moment when you switch themes (`omarchy-theme-set`, the theme
 menu), without a restart. Light themes work too.
 
-- **Glass**: the window is see-through and Hyprland blurs the wallpaper
-  behind it (like Omarchy's own glass apps), with a faint glow of the
-  theme's accent in the corner. Dialogs stay opaque.
+- **Glass**: the window follows Omarchy's window transparency (Opaque,
+  Transparent or Glassy) live, see-through exactly like Nautilus and
+  Folio, with a faint glow of the theme's accent in the corner. Dialogs
+  stay opaque.
 - **The palette as a map**: every item gets a line icon in the color its
   kind has in your theme: folders in the accent, documents yellow, code
   cyan, images magenta, video red, audio green, archives orange, programs
@@ -309,7 +310,7 @@ list_zoom = 0                  # 0..4, saved on change
 grid_zoom = 1                  # 0..4, saved on change
 columns = "type,owner"         # extra list columns; ☰ > Visible Columns
 theme = "omarchy"              # "omarchy" (default) or "system" (plain GTK)
-glass = true                   # see-through window (Omarchy look)
+glass = true                   # follow Omarchy's window transparency (false: opaque)
 icons = "line"                 # "line" (colored by kind) or "color"
 ```
 

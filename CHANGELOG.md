@@ -17,6 +17,10 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ### Changed
 
+- The window's see-through background follows Omarchy's window
+  transparency, live: solid under Opaque, as see-through as Nautilus under
+  Transparent (the default), and faded by Hyprland like every window under
+  Glassy. It used to be a fixed 80%.
 - The icon is one SVG instead of eight PNG sizes; `make install` removes
   the old PNGs.
 
