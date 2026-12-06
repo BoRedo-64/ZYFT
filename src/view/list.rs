@@ -94,9 +94,16 @@ impl FileList {
         let hub = RowRefreshHub::new();
         let name_cells: NameCells = Rc::default();
         let tree: Tree = Rc::default();
+        // Weak: the rows' handlers on the hub hold the thumbnails (through
+        // their bind), so a strong hub here would keep both alive forever.
         let thumbs = {
-            let hub = hub.clone();
-            Thumbs::new(move |info| hub.announce(info))
+            let signal = hub.signal.downgrade();
+            let changed = Rc::downgrade(&hub.changed);
+            Thumbs::new(move |info| {
+                if let (Some(signal), Some(changed)) = (signal.upgrade(), changed.upgrade()) {
+                    RowRefreshHub { signal, changed }.announce(info);
+                }
+            })
         };
         let drag_files: DragFiles = Rc::default();
 
@@ -252,8 +259,10 @@ impl FileList {
             .propagation_phase(gtk::PropagationPhase::Capture)
             .build();
         let selection: Rc<RefCell<Option<gtk::SelectionModel>>> = Rc::default();
-        let (stack, sel) = (widget.clone(), selection.clone());
+        // Weak: the gesture belongs to the stack.
+        let (stack, sel) = (widget.downgrade(), selection.clone());
         press.connect_pressed(move |gesture, _, x, y| {
+            let Some(stack) = stack.upgrade() else { return };
             ensure_rubberband_css();
             let state = gesture.current_event_state();
             let modifiers =
@@ -454,6 +463,27 @@ impl FileList {
             ViewMode::Grid => self.grid_view.set_model(Some(&model)),
         }
         self.selection.replace(Some(model));
+    }
+
+    /// The tab is closing: unparents the popovers and lets go of the
+    /// models, so the views and the models (whose signal handlers hold the
+    /// views) can be freed.
+    pub fn detach(&self) {
+        // Popovers (context menus, rename) must be unparented before the
+        // view is disposed: GtkStack's dispose only removes its pages and
+        // would loop forever on them. `destroy` comes too late for that.
+        let mut child = self.widget.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if widget.is::<gtk::Popover>() {
+                widget.unparent();
+            }
+        }
+        self.column_view.set_model(None::<&gtk::SelectionModel>);
+        self.grid_view.set_model(None::<&gtk::SelectionModel>);
+        self.selection.take();
+        self.tree.take();
+        self.drag_files.take();
     }
 
     /// Call when a new folder starts loading.

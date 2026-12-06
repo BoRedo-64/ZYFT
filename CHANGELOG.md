@@ -28,6 +28,14 @@ While the version is 0.x, minor releases may change behavior or config keys.
 - The icon is one SVG instead of eight PNG sizes; `make install` removes
   the old PNGs.
 
+### Fixed
+
+- The daemon no longer leaks every window it closes. A closed window, its
+  folder listing, thumbnails and views were never freed (about 11 MB each
+  with a folder of photos), so `zyft --daemon` kept growing. Closing a
+  window or tab now frees it, and the daemon gives the memory back to the
+  system: it stays flat however many windows are opened and closed.
+
 ## [0.1.1] - 2026-12-06
 
 ### Fixed

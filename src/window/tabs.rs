@@ -12,7 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
@@ -86,15 +86,25 @@ impl Shell {
         });
 
         let tab = shell.add_tab(location, false);
-        // The window owns the shell; released when the window is destroyed.
-        let keep = shell.clone();
-        window.connect_destroy(move |_| {
-            for tab in keep.tabs.take() {
-                if let Some(split) = tab.split.take() {
-                    split.pane.teardown();
+        // The window owns the shell until it closes. GTK only emits `destroy`
+        // once nothing holds the window any more, and the shell and its tabs
+        // hold it, so they are let go of here instead (or the daemon kept
+        // every closed window).
+        let keep = RefCell::new(Some(shell.clone()));
+        window.connect_close_request(move |_| {
+            if let Some(shell) = keep.take() {
+                for tab in shell.tabs.take() {
+                    if let Some(split) = tab.split.take() {
+                        split.pane.teardown();
+                    }
+                    tab.teardown();
                 }
-                tab.teardown();
+                shell.current.replace(Weak::new());
+                // Once GTK has freed the window, give the memory back to
+                // the system (the daemon keeps running).
+                glib::timeout_add_local_once(Duration::from_millis(500), release_memory);
             }
+            glib::Propagation::Proceed
         });
         tab.focus_list();
         window.present();
@@ -416,4 +426,20 @@ fn tab_label(shell: &Rc<Shell>, tab: &Rc<ZyftWindow>) -> gtk::Box {
     });
     b.add_controller(middle);
     b
+}
+
+/// Returns freed heap memory to the system. glibc keeps memory freed in the
+/// middle of the heap for reuse, so without this a daemon that has closed
+/// its windows still shows their memory as used.
+fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: malloc_trim only releases free memory; any thread may call it.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
 }

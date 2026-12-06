@@ -254,6 +254,7 @@ impl ZyftWindow {
         if let Some(monitor) = self.monitor.take() {
             monitor.cancel();
         }
+        self.list.detach();
         for op in self.ops.running.borrow().iter() {
             op.ctl.cancel.cancel();
         }
@@ -393,10 +394,8 @@ impl ZyftWindow {
             let menu = gtk::PopoverMenu::from_model(Some(model));
             menu.set_has_arrow(false);
             menu.set_halign(gtk::Align::Start);
+            // Unparented by `FileList::detach` when the tab closes.
             menu.set_parent(&list.widget);
-            // A popover must be unparented before its parent is finalized.
-            let popover = menu.clone();
-            list.widget.connect_destroy(move |_| popover.unparent());
             menu
         };
         let context_menu = make_menu(&ops.item_menu);
@@ -463,12 +462,16 @@ impl ZyftWindow {
         notice: &gtk::Label,
         listing_since: &Rc<Cell<Option<Instant>>>,
     ) {
+        // Weak: this runs from the loader's and the models' own signals.
         let update = {
             let item_count = item_count.clone();
-            let loader = model.loader.clone();
+            let loader = model.loader.downgrade();
             // Items of the folder itself, not of expanded subfolders.
-            let sorted = model.sort_model.clone();
+            let sorted = model.sort_model.downgrade();
             move || {
+                let (Some(loader), Some(sorted)) = (loader.upgrade(), sorted.upgrade()) else {
+                    return;
+                };
                 let text = model::item_count_text(sorted.n_items());
                 if loader.is_loading() {
                     item_count.set_text(&format!("Loading… {text}"));
