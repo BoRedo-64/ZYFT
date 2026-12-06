@@ -74,7 +74,9 @@ struct Inner {
     /// Pinned at the bottom: Trash.
     bottom: gtk::ListBox,
     root: gtk::Box,
-    toggle: gtk::Button,
+    /// The Collapse row (alone in its own list, so it looks like a place).
+    toggle: gtk::ListBoxRow,
+    toggle_box: gtk::Box,
     toggle_icon: gtk::Image,
     /// "Collapse", next to the arrow while expanded.
     toggle_label: gtk::Label,
@@ -128,19 +130,28 @@ impl Sidebar {
             .child(&list)
             .vexpand(true)
             .build();
-        // Laid out like a row: the arrow in the icon column, then its name.
+        // A row like the places (same size and hover): the arrow in the icon
+        // column, then its name. Its own list, so it is never selected.
         let toggle_icon = gtk::Image::from_icon_name("pan-start-symbolic");
-        let toggle_label = gtk::Label::builder().label("Collapse").xalign(0.0).build();
+        let toggle_label = gtk::Label::builder()
+            .label("Collapse")
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
         let toggle_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         toggle_box.append(&toggle_icon);
         toggle_box.append(&toggle_label);
-        let toggle = gtk::Button::builder().child(&toggle_box).build();
-        toggle.add_css_class("flat");
-        toggle.add_css_class("zyft-sidebar-toggle");
+        let toggle = gtk::ListBoxRow::new();
+        toggle.set_child(Some(&toggle_box));
+        let toggle_list = gtk::ListBox::new();
+        toggle_list.add_css_class("navigation-sidebar");
+        toggle_list.add_css_class("zyft-sidebar-toggle");
+        toggle_list.set_selection_mode(gtk::SelectionMode::None);
+        toggle_list.append(&toggle);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("zyft-sidebar");
         root.append(&scrolled);
-        root.append(&toggle);
+        root.append(&toggle_list);
         root.append(&bottom);
 
         let inner = Rc::new(Inner {
@@ -148,6 +159,7 @@ impl Sidebar {
             bottom: bottom.clone(),
             root: root.clone(),
             toggle: toggle.clone(),
+            toggle_box,
             toggle_icon,
             toggle_label,
             paned: RefCell::default(),
@@ -190,7 +202,12 @@ impl Sidebar {
             });
         }
 
-        toggle.set_action_name(Some("win.toggle-sidebar"));
+        let weak = Rc::downgrade(&inner);
+        toggle_list.connect_row_activated(move |_, _| {
+            if let Some(inner) = weak.upgrade() {
+                inner.set_collapsed_everywhere(!collapsed());
+            }
+        });
 
         inner.install_menu();
         inner.install_drop_to_bookmark();
@@ -332,7 +349,7 @@ impl Inner {
         } else {
             "Collapse Sidebar"
         }));
-        self.toggle.set_halign(if c {
+        self.toggle_box.set_halign(if c {
             gtk::Align::Center
         } else {
             gtk::Align::Fill

@@ -486,24 +486,19 @@ window.zyft separator { background: alpha(@zy_fg, 0.06); }
   box-shadow: inset 3px 0 0 @zy_accent;
 }
 .navigation-sidebar > row:selected image { color: @zy_accent; }
-/* The arrow above Trash, laid out like a row ("Collapse" next to it).
-   Collapsed, the sidebar shows only icons: no backgrounds, the current place
-   is its icon in the accent, a hovered one a darker shade of it. */
-.zyft-sidebar-toggle {
-  margin: 2px 8px; padding: 6px 10px; min-height: 0; min-width: 0; border-radius: 10px;
-  color: @zy_muted; font-weight: normal;
-  transition: background-color 160ms ease, color 160ms ease;
-}
-.zyft-sidebar-toggle:hover { background: alpha(@zy_fg, 0.06); color: @zy_fg; }
-.zyft-sidebar.collapsed .zyft-sidebar-toggle { margin: 2px 6px; padding: 6px 8px; }
+/* Collapsed, the sidebar shows only icons: no backgrounds, the current
+   place is its icon in the accent, a hovered one a darker shade of it.
+   The left padding is half the paned handle (its hairline is in the
+   middle), so the icons sit centered between the window edge and the line.
+   The Collapse row is a place row in its own list. */
+.zyft-sidebar.collapsed { padding-left: 4px; }
+.zyft-sidebar-toggle { padding: 0; }
 .zyft-sidebar.collapsed .navigation-sidebar > row { margin: 1px 6px; padding: 7px 0; }
 .zyft-sidebar.collapsed .navigation-sidebar > row:hover,
-.zyft-sidebar.collapsed .navigation-sidebar > row:selected,
-.zyft-sidebar.collapsed .zyft-sidebar-toggle:hover {
+.zyft-sidebar.collapsed .navigation-sidebar > row:selected {
   background: none; box-shadow: none;
 }
-.zyft-sidebar.collapsed .navigation-sidebar > row:hover:not(:selected) image,
-.zyft-sidebar.collapsed .zyft-sidebar-toggle:hover image {
+.zyft-sidebar.collapsed .navigation-sidebar > row:hover:not(:selected) image {
   color: mix(@zy_accent, @zy_bg, 0.35);
 }
 
