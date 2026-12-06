@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "zyft"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gtk4",
  "tempfile",
