@@ -8,6 +8,8 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
 ### Fixed
 
 - Undo after pasting with Replace now also brings back the item that was
@@ -59,5 +61,6 @@ First public release.
   folder composition bar.
 - Resident daemon (`zyft --daemon`) for instant windows; `--version`.
 
-[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/BoRedo-64/ZYFT/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/BoRedo-64/ZYFT/releases/tag/v0.1.0
