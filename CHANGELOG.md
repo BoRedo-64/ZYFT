@@ -8,6 +8,18 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Added
+
+- A new app icon that follows the Omarchy theme: on Omarchy, `make install`
+  adds it to the papercraft and arcade icon sets, so the dock and app
+  launcher draw it in the current theme's colors and redraw it on every
+  theme switch. Other systems get the plain icon.
+
+### Changed
+
+- The icon is one SVG instead of eight PNG sizes; `make install` removes
+  the old PNGs.
+
 ## [0.1.1] - 2026-12-06
 
 ### Fixed

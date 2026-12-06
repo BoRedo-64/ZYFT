@@ -1,4 +1,4 @@
-<p align="center"><img src="data/icons/hicolor/256x256/apps/dev.zyft.Zyft.png" width="128" alt="ZYFT logo"></p>
+<p align="center"><img src="data/icons/hicolor/scalable/apps/dev.zyft.Zyft.svg" width="128" alt="ZYFT logo"></p>
 
 <h1 align="center">ZYFT</h1>
 
@@ -266,6 +266,11 @@ menu), without a restart. Light themes work too.
 - **Pills**: the selection, the active place in the sidebar and the
   current folder in the path bar are soft accent pills; the header has no
   bar; sizes, dates and the status bar are in the monospace font.
+
+The app icon follows the theme too: `make install` adds ZYFT to Omarchy's
+papercraft and arcade icon sets (`~/.config/omarchy/icons/`), so the dock
+and app launcher draw it in the theme's colors and redraw it on every theme
+switch. With the original set, or outside Omarchy, the plain icon shows.
 
 Secondary text is mixed from the theme's foreground and background, so it
 stays readable even with themes whose "muted" color is very dark. Without
