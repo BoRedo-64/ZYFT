@@ -257,10 +257,12 @@ On Omarchy, ZYFT takes its colors from the current theme
 within a moment when you switch themes (`omarchy-theme-set`, the theme
 menu), without a restart. Light themes work too.
 
+- **Tinted background**: never flat black. The background is one solid
+  color, your theme's background tinted with its accent made vivid (same
+  hue, more saturation), so even muted themes get color.
 - **Glass**: the window follows Omarchy's window transparency (Opaque,
   Transparent or Glassy) live, see-through exactly like Nautilus and
-  Folio, with a faint glow of the theme's accent in the corner. Dialogs
-  stay opaque.
+  Folio. Dialogs stay opaque.
 - **The palette as a map**: every item gets a line icon in the color its
   kind has in your theme: folders in the accent, documents yellow, code
   cyan, images magenta, video red, audio green, archives orange, programs

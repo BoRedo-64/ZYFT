@@ -10,6 +10,10 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ### Added
 
+- A colored background instead of near-black: one solid color, the theme's
+  background tinted with its accent made vivid (same hue, more saturation),
+  so muted themes get color too. It follows theme changes live. The faint
+  accent glow in the corner is gone.
 - The sidebar collapses to its icons with "Collapse" above Trash (or F9).
   Collapsed, the names show as tooltips, the current place is its icon in
   the accent color and a hovered one a darker shade of it, without
@@ -25,6 +29,11 @@ While the version is 0.x, minor releases may change behavior or config keys.
   the hovered place are tinted across the sidebar's full width.
 - The status bar (item count, composition bar, selection) sits under the
   file view, next to the sidebar, which now runs the full window height.
+
+### Fixed
+
+- File names were black with a dark Omarchy theme when the system color
+  scheme is light (GTK 4.16+ colors views through its own variables).
 
 ## [0.1.2] - 2026-12-06
 

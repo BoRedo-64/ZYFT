@@ -312,6 +312,56 @@ impl Palette {
     }
 }
 
+/// `hex` with the same hue, made vivid for the background tint: muted
+/// palettes (a rose grey, a lavender) become coral, violet. Greys stay grey.
+fn vivid(hex: &str, dark: bool) -> String {
+    let h = hex.trim_start_matches('#');
+    let ch = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0) as f32 / 255.0;
+    if h.len() < 6 {
+        return hex.to_string();
+    }
+    let (r, g, b) = (ch(0), ch(2), ch(4));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    let s = if d == 0.0 {
+        0.0
+    } else {
+        d / (1.0 - (2.0 * l - 1.0).abs())
+    };
+    if s < 0.06 {
+        return format!("#{}", &h[..6]);
+    }
+    let hue = if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    } * 60.0;
+    let s = s.max(0.62);
+    let l = if dark {
+        l.clamp(0.52, 0.64)
+    } else {
+        l.clamp(0.45, 0.58)
+    };
+    // HSL back to RGB.
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((hue / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match (hue / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    let to = |v: f32| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", to(r), to(g), to(b))
+}
+
 fn is_hex_color(v: &str) -> bool {
     let hex = v.strip_prefix('#').unwrap_or("");
     matches!(hex.len(), 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
@@ -374,6 +424,13 @@ pub fn css(p: &Palette, glass: Option<Transparency>) -> String {
     // Secondary text is mixed from the theme's own foreground and
     // background rather than taken from its "muted" color, which some
     // themes make too dark to read: this way it always has contrast.
+    // The window's color: the theme background tinted with its accent made
+    // vivid, so near-black and muted themes get some color.
+    let tint = vivid(&c("accent", &[]), p.dark);
+    out.push_str(&format!(
+        "@define-color zy_tint {tint};\n@define-color zy_base mix(@zy_bg, @zy_tint, {});\n",
+        if p.dark { 0.12 } else { 0.08 }
+    ));
     out.push_str(
         "@define-color zy_fg_dim mix(@zy_fg, @zy_bg, 0.22);\n\
          @define-color zy_muted mix(@zy_fg, @zy_bg, 0.42);\n",
@@ -409,17 +466,14 @@ pub fn css(p: &Palette, glass: Option<Transparency>) -> String {
     // (focused, then unfocused). Under Glassy, Hyprland already fades the
     // whole window like every other one, so the background stays solid.
     let (window_bg, backdrop_bg) = match glass {
-        Some(Transparency::Transparent) => ("alpha(@zy_bg, 0.985)", "alpha(@zy_bg, 0.96)"),
-        _ => ("@zy_bg", "@zy_bg"),
+        Some(Transparency::Transparent) => ("alpha(@zy_base, 0.985)", "alpha(@zy_base, 0.96)"),
+        _ => ("@zy_base", "@zy_base"),
     };
     out.push_str(&format!(
         "window {{ background-color: @zy_bg; color: @zy_fg; }}
 window.zyft:backdrop {{ background-color: {backdrop_bg}; }}
 window.zyft {{
   background-color: {window_bg};
-  background-image:
-    radial-gradient(circle at 0% 0%, alpha(@zy_accent, 0.16), transparent 45%),
-    radial-gradient(circle at 100% 100%, alpha(@zy_magenta, 0.07), transparent 40%);
   transition: background-color 500ms ease, color 500ms ease;
 }}
 "
@@ -466,6 +520,11 @@ window.zyft scrolledwindow, window.zyft viewport, window.zyft columnview,
 window.zyft listview, window.zyft gridview, window.zyft stack,
 window.zyft notebook, window.zyft notebook > stack,
 window.zyft searchbar > revealer > box { background: transparent; }
+/* GTK 4.16+ Adwaita colors views through its own CSS variables, which
+   @define-color does not reach: with a light system setting, names in a
+   dark theme came out black. */
+window.zyft .view, window.zyft columnview, window.zyft listview,
+window.zyft gridview { color: @zy_fg; }
 /* A hairline in the middle of the (wider) paned handle. */
 window.zyft paned > separator {
   background: none;
@@ -811,14 +870,27 @@ bogus = "not a color"
         for name in ["zy_bg", "zy_accent", "zy_cyan", "zy_bright_green"] {
             assert!(css.contains(&format!("@define-color {name} #")), "{name}");
         }
-        assert!(css.contains("alpha(@zy_bg, 0.985)"));
-        assert!(css.contains("alpha(@zy_bg, 0.96)"));
+        assert!(css.contains("alpha(@zy_base, 0.985)"));
+        assert!(css.contains("alpha(@zy_base, 0.96)"));
         for solid in [None, Some(Transparency::Opaque), Some(Transparency::Glassy)] {
             assert!(
                 !super::css(&p, solid).contains("alpha(@zy_bg, 0.9"),
                 "{solid:?}"
             );
         }
+    }
+
+    #[test]
+    fn vivid_keeps_hue_and_greys() {
+        // A muted rose becomes a saturated coral; greys stay grey.
+        assert_eq!(super::vivid("#808080", true), "#808080");
+        let v = super::vivid("#b59790", true);
+        let (r, g, b) = (
+            u8::from_str_radix(&v[1..3], 16).unwrap(),
+            u8::from_str_radix(&v[3..5], 16).unwrap(),
+            u8::from_str_radix(&v[5..7], 16).unwrap(),
+        );
+        assert!(r > g && g > b && r - b > 90, "{v}");
     }
 
     #[test]
