@@ -375,9 +375,10 @@ impl ZyftWindow {
             .resize_start_child(false)
             .shrink_start_child(false)
             .shrink_end_child(false)
-            .position(180)
+            .position(156)
             .vexpand(true)
             .build();
+        paned.add_css_class("zyft-sidebar-paned");
         sidebar.attach(&paned);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);

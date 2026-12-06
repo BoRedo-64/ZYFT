@@ -20,9 +20,9 @@ pub const STARRED_URI: &str = "starred:///";
 const BOTTOM: u8 = 3;
 /// Width of the sidebar: collapsed (icons only), and at least when expanded.
 const COLLAPSED_WIDTH: i32 = 52;
-const MIN_WIDTH: i32 = 160;
+const MIN_WIDTH: i32 = 140;
 /// Expanded width of a sidebar that has not been resized.
-const DEFAULT_WIDTH: i32 = 180;
+const DEFAULT_WIDTH: i32 = 156;
 
 thread_local! {
     /// Collapsed or not: the same in every window, saved in the config.

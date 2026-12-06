@@ -20,6 +20,9 @@ While the version is 0.x, minor releases may change behavior or config keys.
 ### Changed
 
 - Trash is pinned at the bottom of the sidebar.
+- The sidebar is narrower (156 px by default). The current place is an
+  accent-tinted background without the accent edge on its left, and it and
+  the hovered place are tinted across the sidebar's full width.
 - The status bar (item count, composition bar, selection) sits under the
   file view, next to the sidebar, which now runs the full window height.
 

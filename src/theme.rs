@@ -472,26 +472,26 @@ window.zyft paned > separator {
   background-image: linear-gradient(alpha(@zy_fg, 0.07), alpha(@zy_fg, 0.07));
   background-size: 1px 100%; background-repeat: no-repeat; background-position: center;
 }
+/* Beside the sidebar the hairline is the handle's left edge, so the row
+   tints reach it and collapsed icons sit centered. */
+window.zyft paned.zyft-sidebar-paned > separator { background-position: left; }
 window.zyft separator { background: alpha(@zy_fg, 0.06); }
 
-/* Sidebar: quiet rows, the active place is an accent pill with a rail. */
+/* Sidebar: quiet rows; hovered and current ones are tinted across its full
+   width, up to the divider. */
 .navigation-sidebar { background: transparent; padding: 4px 0; }
 .navigation-sidebar > row {
-  border-radius: 10px; margin: 1px 8px; padding: 6px 10px;
+  border-radius: 0; margin: 1px 0; padding: 6px 16px;
   color: @zy_fg_dim; transition: background-color 160ms ease, color 160ms ease;
 }
 .navigation-sidebar > row:hover { background: alpha(@zy_fg, 0.06); color: @zy_fg; }
 .navigation-sidebar > row:selected {
   background: alpha(@zy_accent, 0.20); color: @zy_fg;
-  box-shadow: inset 3px 0 0 @zy_accent;
 }
 .navigation-sidebar > row:selected image { color: @zy_accent; }
 /* Collapsed, the sidebar shows only icons: no backgrounds, the current
    place is its icon in the accent, a hovered one a darker shade of it.
-   The left padding is half the paned handle (its hairline is in the
-   middle), so the icons sit centered between the window edge and the line.
    The Collapse row is a place row in its own list. */
-.zyft-sidebar.collapsed { padding-left: 4px; }
 .zyft-sidebar-toggle { padding: 0; }
 .zyft-sidebar.collapsed .navigation-sidebar > row { margin: 1px 6px; padding: 7px 0; }
 .zyft-sidebar.collapsed .navigation-sidebar > row:hover,
