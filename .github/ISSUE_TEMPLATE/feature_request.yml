@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest an idea for ZYFT
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do?
+      description: The problem or workflow, not just the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: How could it work?
+      description: Keyboard shortcut, menu item, how another file manager does it...
