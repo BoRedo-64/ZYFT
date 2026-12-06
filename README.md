@@ -1,25 +1,73 @@
 <p align="center"><img src="data/icons/hicolor/256x256/apps/dev.zyft.Zyft.png" width="128" alt="ZYFT logo"></p>
 
-# ZYFT
+<h1 align="center">ZYFT</h1>
 
-A fast, lightweight GTK4 file manager for Omarchy (Arch Linux + Hyprland).
+<p align="center">
+  A fast, lightweight GTK4 file manager for Omarchy (Arch Linux + Hyprland),<br>
+  with the features of Nautilus and the colors of your theme.
+</p>
 
-v1 features: breadcrumb path bar, places sidebar, sortable list (folders
-first, natural sort), history navigation, live updates, open / open with,
-hidden files, multi-select, rename, new folder, copy / cut / paste with
-conflict handling and progress, trash with undo, type to find, context menu,
-and a resident daemon for instant windows.
+<p align="center">
+  <a href="https://github.com/BoRedo-64/ZYFT/actions/workflows/ci.yml"><img src="https://github.com/BoRedo-64/ZYFT/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/BoRedo-64/ZYFT/releases/latest"><img src="https://img.shields.io/github/v/release/BoRedo-64/ZYFT?sort=semver" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/BoRedo-64/ZYFT" alt="MIT license"></a>
+</p>
 
-## Build
+<p align="center"><img src="docs/screenshots/main.png" alt="ZYFT showing a Downloads folder in the Tokyo Night theme"></p>
+
+## Highlights
+
+- **Fast**: about half of Nautilus' startup time (130 ms cold, 32 ms with
+  the resident daemon; see [Performance](#performance)); folders load in the
+  background, so a folder of 50,000 files never freezes the UI.
+- **Follows your Omarchy theme live**: glass window, line icons colored by
+  file kind, and a bar showing what the folder is made of.
+- **Everything you use in Nautilus**: tabs, split view, search with filters,
+  batch rename, archives, network shares, Trash, undo / redo for every file
+  operation.
+- **Safe**: nothing is ever deleted permanently without asking; copies never
+  leave half-written files behind.
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/icon-view.png" alt="Icon view with image thumbnails"></td>
+    <td><img src="docs/screenshots/split-view.png" alt="Split view with two panes"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/theme-gruvbox.png" alt="Gruvbox theme"></td>
+    <td><img src="docs/screenshots/theme-catppuccin-latte.png" alt="Catppuccin Latte light theme"></td>
+  </tr>
+  <tr>
+    <td align="center">Icon view and split view</td>
+    <td align="center">Gruvbox and Catppuccin Latte themes</td>
+  </tr>
+</table>
+
+## Install
+
+### From a release (no Rust needed)
+
+Download the latest `zyft-X.Y.Z-x86_64-linux.tar.gz` from
+[Releases](https://github.com/BoRedo-64/ZYFT/releases/latest), then:
+
+```sh
+sudo pacman -S --needed gtk4
+tar xzf zyft-*-x86_64-linux.tar.gz
+cd zyft-*-x86_64-linux
+make install BINARY=./zyft   # into ~/.local (PREFIX=/usr/local for all users)
+```
+
+### From source
 
 ```sh
 sudo pacman -S --needed rust gtk4 base-devel pkgconf
-make build      # release build
-make run        # debug run (ARGS="/some/path")
-make test
-make lint
-make install    # ~/.local/bin/zyft and ~/.local/share/applications/zyft.desktop
+git clone https://github.com/BoRedo-64/ZYFT.git && cd ZYFT
+make install    # release build into ~/.local/bin and ~/.local/share
 ```
+
+`make uninstall` removes it again. Optional: `libarchive` (bsdtar, for
+archives; installed on Arch by default) and `gvfs` with its backends
+(`gvfs-smb`, `gvfs-nfs`, ...) for network locations.
 
 Set as the default folder handler:
 
@@ -41,6 +89,7 @@ resident process opens the window. Closing the last window keeps the daemon.
 
 ```
 zyft [--daemon] [PATH]
+zyft --version
 ```
 
 `PATH` defaults to `start_dir` from the config, else `$HOME`. Relative
@@ -401,3 +450,20 @@ PSS from `/proc/<pid>/smaps_rollup`, CPU over 10 s of idling:
 - `start_dir` and other config keys are read when the first instance starts;
   restart the daemon after editing the file by hand.
 - Copy verification compares sizes and structure, not file contents.
+
+## Development
+
+```sh
+make run ARGS=/some/path   # debug run
+make test
+make lint                  # rustfmt + clippy
+make screenshots           # regenerate docs/screenshots (headless, demo files)
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and the release process,
+and [TESTING.md](TESTING.md) for the manual test checklist. Changes are listed
+in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE)
