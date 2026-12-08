@@ -8,12 +8,25 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 ### Added
 
 - Disk Stats panel (the pie chart button next to Search, or Ctrl+Shift+D): a
   ring of how full the current drive is, the folder's total size, kinds of
   files and biggest items (counted in the background, shown as it goes),
   and every mounted drive. Click an item or drive to go to it.
+
+### Changed
+
+- Properties (Ctrl+I) opens in the same right-side panel instead of a
+  window, and follows the selection while open. Ctrl+I again closes it.
+
+### Fixed
+
+- Properties of a small folder no longer stays on "Counting…".
+- Header buttons' hover and selected highlight is a true circle (it was
+  taller than wide).
 
 ## [0.2.2] - 2026-12-08
 
@@ -161,7 +174,8 @@ First public release.
   folder composition bar.
 - Resident daemon (`zyft --daemon`) for instant windows; `--version`.
 
-[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/BoRedo-64/ZYFT/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/BoRedo-64/ZYFT/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.1.2...v0.2.0
