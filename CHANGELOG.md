@@ -8,6 +8,8 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
 ### Changed
 
 - The right-click menu is shorter and has icons. On files, Cut, Copy,
@@ -136,7 +138,8 @@ First public release.
   folder composition bar.
 - Resident daemon (`zyft --daemon`) for instant windows; `--version`.
 
-[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/BoRedo-64/ZYFT/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/BoRedo-64/ZYFT/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/BoRedo-64/ZYFT/compare/v0.1.0...v0.1.1
