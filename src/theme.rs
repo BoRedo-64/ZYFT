@@ -649,6 +649,13 @@ popover > arrow { background: @zy_bg_dark; border: 1px solid alpha(@zy_accent, 0
 popover modelbutton { border-radius: 8px; }
 popover modelbutton:hover, popover modelbutton:selected { background: alpha(@zy_accent, 0.22); }
 popover modelbutton accelerator { color: @zy_muted; }
+popover.zyft-menu button.zyft-menu-row:hover, popover.zyft-menu button.zyft-menu-tool:hover,
+popover.zyft-menu button.zyft-menu-row:focus-visible, popover.zyft-menu button.zyft-menu-tool:focus-visible {
+  background: alpha(@zy_accent, 0.22); outline: none;
+}
+popover.zyft-menu button.zyft-menu-row:hover image, popover.zyft-menu button.zyft-menu-tool:hover image { color: @zy_accent; opacity: 1; }
+popover.zyft-menu button.zyft-menu-danger:hover image { color: @zy_red; }
+popover.zyft-menu .zyft-menu-accel { color: @zy_muted; opacity: 1; }
 entry { border-radius: 10px; }
 entry:focus-within { outline: 2px solid alpha(@zy_accent, 0.6); outline-offset: -2px; }
 selection, text selection { background: alpha(@zy_accent, 0.40); color: @zy_fg; }

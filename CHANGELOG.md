@@ -8,6 +8,18 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Changed
+
+- The right-click menu is shorter and has icons. On files, Cut, Copy,
+  Rename and Move to Trash are a row of icon buttons at the top. Below them
+  are the everyday items, each shown only when it applies (Open in New Tab,
+  Open With…, Star, Compress…, Extract Here, Copy Path, Properties), and
+  the rest is under More. The folder and Trash menus have icons too.
+
+### Removed
+
+- Open in the right-click menu: double click or Enter opens.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

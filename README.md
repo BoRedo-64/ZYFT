@@ -232,14 +232,24 @@ shows one with its progress and Cancel, or "N operations" with their
 combined progress and a button listing each with its own Cancel. Two
 pastes into the same folder never pick the same "(2)" name.
 
-Other context menu items, shown when they apply: Copy to… / Move to… (pick
-a folder), Open Item Location (for search, Recent and Starred results),
-Set as Wallpaper (images, through `omarchy-theme-bg-set`), Mount Disk Image
-(`.iso`/`.img`, with `gnome-disk-image-mounter` or `udisksctl`), Open as
-Administrator (folders, through gvfs `admin://`; asks for your password)
-and Scripts: executable files in `~/.local/share/zyft/scripts` or
-`~/.local/share/nautilus/scripts` get the selection as arguments and the
-`NAUTILUS_SCRIPT_*` variables, like Nautilus scripts.
+The right-click menu is short and has icons. On files and folders, a row of
+buttons at the top does Cut, Copy, Rename and Move to Trash (hover for the
+name and shortcut). Below it are the everyday items, each shown only when
+it applies: Open in New Tab (folders), Open With… (one file), Open Item
+Location (search, Recent and Starred results), Star / Unstar, Compress…,
+Extract Here (archives), Copy Path and Properties. To open an item,
+double click it or press Enter.
+
+Everything else is under **More**: Open in New Window, Open as
+Administrator (folders, through gvfs `admin://`; asks for your password),
+Copy to… / Move to… (pick a folder), Copy / Move to Other Pane (while
+split), Make Link, Add to Bookmarks, Set as Wallpaper (images, through
+`omarchy-theme-bg-set`), Mount Disk Image (`.iso`/`.img`, with
+`gnome-disk-image-mounter` or `udisksctl`), Paste Here, New Folder, Open
+Terminal Here and Scripts. Scripts are executable files in
+`~/.local/share/zyft/scripts` or `~/.local/share/nautilus/scripts`. They
+get the selection as arguments and the `NAUTILUS_SCRIPT_*` variables,
+like Nautilus scripts.
 
 Properties of your own folder has "Change Permissions for Enclosed
 Files…": set the access of every file and every folder inside at once
@@ -249,8 +259,8 @@ folder's filesystem).
 Name clashes (Replace / Skip / Keep Both) show both items side by side:
 thumbnail, size and date of the existing and the incoming one.
 
-The context menu also has Open With… and Open Terminal Here (`$TERMINAL`,
-else `xdg-terminal-exec`, else `alacritty`, started in the current folder).
+Open Terminal Here starts `$TERMINAL`, else `xdg-terminal-exec`, else
+`alacritty`, in the current folder.
 
 ## Look: Prism (Omarchy theme)
 

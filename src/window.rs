@@ -24,6 +24,7 @@ mod create;
 mod dnd;
 mod extras;
 mod fileops;
+mod menus;
 mod network;
 mod preview;
 mod search;
@@ -410,6 +411,10 @@ impl ZyftWindow {
         let folder_menu = make_menu(&ops.background_menu);
         let trash_menu = make_menu(&ops.trash_menu);
         let trash_item_menu = make_menu(&ops.trash_item_menu);
+        menus::attach(&context_menu, menus::ITEM);
+        menus::attach(&folder_menu, menus::BACKGROUND);
+        menus::attach(&trash_menu, menus::TRASH);
+        menus::attach(&trash_item_menu, menus::TRASH_ITEM);
         let back_action = gio::SimpleAction::new("back", None);
         let forward_action = gio::SimpleAction::new("forward", None);
 

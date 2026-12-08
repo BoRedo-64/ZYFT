@@ -16,7 +16,7 @@ use zyft::ops::exec::{self, Control, Mode};
 use zyft::ops::trash;
 use zyft::ops::{self, Resolution, Source};
 
-use super::{title_for, ZyftWindow};
+use super::{menus, title_for, ZyftWindow};
 use crate::clipboard;
 use crate::dialogs;
 use crate::places;
@@ -203,132 +203,14 @@ impl OpsState {
             .map(|name| (*name, gio::SimpleAction::new(name, None)))
             .collect();
 
-        let item_menu = gio::Menu::new();
-        let section = |items: &[(&str, &str)]| {
-            let m = gio::Menu::new();
-            for (label, action) in items {
-                m.append(Some(label), Some(action));
-            }
-            m
-        };
-        // Items that only make sense sometimes hide while disabled.
-        let optional = |items: &[(&str, &str)]| {
-            let m = gio::Menu::new();
-            for (label, action) in items {
-                let item = gio::MenuItem::new(Some(label), Some(action));
-                item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
-                m.append_item(&item);
-            }
-            m
-        };
-        let open = section(&[
-            ("Open", "win.open"),
-            ("Open in New Tab", "win.open-in-new-tab"),
-            ("Open in New Window", "win.open-in-new-window"),
-            ("Open With…", "win.open-with"),
-        ]);
-        let open_more = optional(&[
-            ("Open Item Location", "win.open-item-location"),
-            ("Open as Administrator", "win.open-as-admin"),
-        ]);
-        for i in 0..open_more.n_items() {
-            open.append_item(&gio::MenuItem::from_model(&open_more, i));
-        }
-        item_menu.append_section(None, &open);
-        item_menu.append_section(
-            None,
-            &section(&[
-                ("Cut", "win.cut"),
-                ("Copy", "win.copy"),
-                ("Paste", "win.paste"),
-                ("Copy to…", "win.copy-to"),
-                ("Move to…", "win.move-to"),
-            ]),
-        );
-        // Only while the tab is split (hidden while the actions are off).
-        let other_pane = gio::Menu::new();
-        for (label, action) in [
-            ("Copy to Other Pane", "win.copy-to-other-pane"),
-            ("Move to Other Pane", "win.move-to-other-pane"),
-        ] {
-            let item = gio::MenuItem::new(Some(label), Some(action));
-            item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
-            other_pane.append_item(&item);
-        }
-        item_menu.append_section(None, &other_pane);
-        item_menu.append_section(
-            None,
-            &section(&[
-                ("Rename…", "win.rename"),
-                ("Make Link", "win.make-link"),
-                ("Move to Trash", "win.trash"),
-            ]),
-        );
-        item_menu.append_section(
-            None,
-            &section(&[
-                ("Compress…", "win.compress"),
-                ("Extract Here", "win.extract-here"),
-            ]),
-        );
-        item_menu.append_section(
-            None,
-            &optional(&[
-                ("Set as Wallpaper", "win.set-wallpaper"),
-                ("Mount Disk Image", "win.mount-image"),
-            ]),
-        );
+        // Right-click menus (see `menus`): the scripts and templates
+        // submenus are filled each time a menu opens.
         let scripts_section = gio::Menu::new();
-        item_menu.append_section(None, &scripts_section);
-        item_menu.append_section(
-            None,
-            &section(&[
-                ("Star", "win.star"),
-                ("Unstar", "win.unstar"),
-                ("Add to Bookmarks", "win.bookmark-selected"),
-            ]),
-        );
-        item_menu.append_section(None, &section(&[("Properties", "win.properties")]));
-        item_menu.append_section(
-            None,
-            &section(&[
-                ("New Folder", "win.new-folder"),
-                ("Copy Path", "win.copy-path"),
-                ("Open Terminal Here", "win.open-terminal"),
-            ]),
-        );
-        let background_menu = gio::Menu::new();
-        background_menu.append_section(None, &section(&[("Paste", "win.paste")]));
         let templates_menu = gio::Menu::new();
-        let create = section(&[("New Folder", "win.new-folder")]);
-        create.append_submenu(Some("New Document"), &templates_menu);
-        create.append(Some("Copy Path"), Some("win.copy-path"));
-        create.append(Some("Open Terminal Here"), Some("win.open-terminal"));
-        background_menu.append_section(None, &create);
-        background_menu.append_section(None, &scripts_section);
-        background_menu.append_section(
-            None,
-            &optional(&[("Open as Administrator", "win.open-as-admin")]),
-        );
-        background_menu.append_section(
-            None,
-            &section(&[
-                ("Bookmark This Folder", "win.bookmark"),
-                ("Properties", "win.properties"),
-            ]),
-        );
-
-        let trash_menu = gio::Menu::new();
-        trash_menu.append(Some("Empty Trash…"), Some("win.empty-trash"));
-        let trash_item_menu = gio::Menu::new();
-        trash_item_menu.append_section(
-            None,
-            &section(&[
-                ("Restore", "win.restore"),
-                ("Delete Permanently…", "win.delete-permanently"),
-            ]),
-        );
-        trash_item_menu.append_section(None, &section(&[("Empty Trash…", "win.empty-trash")]));
+        let item_menu = menus::item_model(&scripts_section);
+        let background_menu = menus::background_model(&templates_menu, &scripts_section);
+        let trash_menu = menus::plain_model(menus::TRASH);
+        let trash_item_menu = menus::plain_model(menus::TRASH_ITEM);
 
         Self {
             status_widgets,
@@ -1679,6 +1561,7 @@ impl ZyftWindow {
             }
         };
         self.update_item_actions();
+        menus::refresh(menu);
         let at = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
         menu.set_pointing_to(Some(&at));
         menu.popup();
