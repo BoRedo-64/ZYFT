@@ -589,6 +589,24 @@ window.zyft gridview > child.zyft-drop-row {
 }
 .zyft-drop-hint { background: @zy_accent; color: @zy_bg; }
 .zyft-empty-icon { color: @zy_accent; opacity: 0.45; }
+
+/* Disk Stats panel. */
+.zyft-stats-panel > separator { background: alpha(@zy_fg, 0.06); }
+.zyft-stats-title { color: @zy_fg; }
+.zyft-stats-heading, .zyft-stats-subheading { color: @zy_muted; opacity: 1; }
+.zyft-stats-sub, .zyft-stats-note { color: @zy_muted; opacity: 1; }
+.zyft-stats-card { background: alpha(@zy_fg, 0.035); box-shadow: inset 0 0 0 1px alpha(@zy_fg, 0.05); }
+.zyft-stats-ring, .zyft-stats-dot.used { color: @zy_accent; }
+.zyft-stats-ring.danger, .zyft-stats-pct.danger { color: @zy_red; }
+.zyft-stats-dot.free { color: alpha(@zy_fg, 0.2); }
+.zyft-stats-dot.total { color: @zy_fg_dim; }
+progressbar.zyft-stats-bar > trough { background: alpha(@zy_fg, 0.08); border: none; }
+progressbar.zyft-stats-bar > trough > progress { background: @zy_accent; border: none; }
+progressbar.zyft-stats-bar.danger > trough > progress { background: @zy_red; }
+list.zyft-stats-list > row { transition: background-color 160ms ease; }
+list.zyft-stats-list > row:hover { background: alpha(@zy_fg, 0.06); }
+.zyft-stats-current { background: alpha(@zy_accent, 0.08); box-shadow: inset 0 0 0 1px alpha(@zy_accent, 0.35); }
+.zyft-stats-current .zyft-stats-drive-icon { color: @zy_accent; }
 .zyft-empty-title { color: @zy_fg; opacity: 0.85; }
 .zyft-empty-hint { color: @zy_muted; opacity: 1; }
 .zyft-meta { color: @zy_muted; font-feature-settings: "tnum"; }

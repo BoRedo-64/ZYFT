@@ -109,6 +109,7 @@ calling shell's folder, also when the daemon opens the window.
 | Ctrl+L                          | Edit the location as text                 |
 | Ctrl+H                          | Show / hide hidden files                  |
 | Ctrl+F                          | Search this folder and its subfolders     |
+| Ctrl+Shift+D                    | Disk Stats panel                          |
 | Ctrl+T / Ctrl+W                 | New tab / close tab                       |
 | Ctrl+PgDn / Ctrl+PgUp           | Next / previous tab (also Ctrl+Tab)       |
 | Alt+1 … Alt+9                   | Go to tab N                               |
@@ -271,6 +272,23 @@ results each say so in the middle of the view.
 Animations are short (100-180 ms) and never hold anything up: the list
 fades in when a folder opens, menus fade in, and the sidebar slides when it
 collapses. They follow GTK's `gtk-enable-animations` setting.
+
+## Disk Stats
+
+The pie chart button next to Search (or Ctrl+Shift+D) slides in a panel on the
+right:
+
+- **This drive**: a ring showing how full the current folder's drive is
+  (red past 90%), with used, free and total space.
+- **This folder**: its total size with every subfolder, the file and folder
+  count, a bar of which kinds of files take the space (videos, images,
+  archives...), and its biggest items. Click one to open it (folders) or
+  select it in the list.
+- **Drives**: every mounted drive with how full it is. Click one to open it.
+
+The folder is counted on another thread, shown as it goes, without crossing
+into other drives or counting hard links twice. Nothing runs while the panel
+is closed; going to another folder stops the count and starts a new one.
 
 ## Look: Prism (Omarchy theme)
 

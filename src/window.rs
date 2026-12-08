@@ -30,6 +30,7 @@ mod network;
 mod preview;
 mod search;
 mod select;
+mod stats;
 mod tabs;
 mod undo;
 
@@ -147,6 +148,8 @@ pub struct ZyftWindow {
     /// File operations state (progress, undo, type to find, menus).
     ops: fileops::OpsState,
     search: search::SearchState,
+    /// The Disk Stats panel on the right.
+    stats: stats::StatsPanel,
 }
 
 impl ZyftWindow {
@@ -262,6 +265,7 @@ impl ZyftWindow {
         if let Some(monitor) = self.monitor.take() {
             monitor.cancel();
         }
+        self.stats.cancel_scan();
         self.list.detach();
         for op in self.ops.running.borrow().iter() {
             op.ctl.cancel.cancel();
@@ -329,6 +333,8 @@ impl ZyftWindow {
         header_box.append(&path_stack);
         let search = search::SearchState::new();
         header_box.append(&search.button);
+        let stats = stats::StatsPanel::new();
+        header_box.append(&stats.button);
         header_box.append(&view_controls());
 
         // Sidebar + file view area.
@@ -401,7 +407,11 @@ impl ZyftWindow {
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&search.bar);
-        root.append(&paned);
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        paned.set_hexpand(true);
+        body.append(&paned);
+        body.append(&stats.revealer);
+        root.append(&body);
         root.set_hexpand(true);
         root.set_vexpand(true);
         let page = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -483,6 +493,7 @@ impl ZyftWindow {
             show_hidden_handler: RefCell::new(None),
             ops,
             search,
+            stats,
         }
     }
 
@@ -575,6 +586,7 @@ impl ZyftWindow {
         // A short fade as the new folder's items come in; nothing waits
         // for it.
         self.list_fade.fade_in(&self.list.widget, 0.35, 140);
+        self.refresh_stats();
         if location.uri() == crate::sidebar::STARRED_URI {
             self.load_starred();
             return;
@@ -925,6 +937,7 @@ impl ZyftWindow {
         self.install_select_actions();
         self.install_extra_actions();
         self.install_composition();
+        self.install_stats();
 
         // Closing a right-click menu must leave focus in the view.
         for menu in [

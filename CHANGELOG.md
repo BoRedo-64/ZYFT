@@ -8,6 +8,13 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Added
+
+- Disk Stats panel (the pie chart button next to Search, or Ctrl+Shift+D): a
+  ring of how full the current drive is, the folder's total size, kinds of
+  files and biggest items (counted in the background, shown as it goes),
+  and every mounted drive. Click an item or drive to go to it.
+
 ## [0.2.2] - 2026-12-08
 
 ### Added

@@ -13,6 +13,7 @@ mod places;
 mod properties;
 mod search;
 mod sidebar;
+mod stats;
 mod theme;
 mod thumbs;
 mod undo;
@@ -153,6 +154,7 @@ fn main() -> glib::ExitCode {
 
         // View: list or icons, zoom.
         app.set_accels_for_action("win.search", &["<Control>f"]);
+        app.set_accels_for_action("win.stats", &["<Control><Shift>d"]);
         app.set_accels_for_action("win.bookmark", &["<Control>d"]);
         app.set_accels_for_action("win.properties", &["<Control>i", "<Alt>Return"]);
 
