@@ -8,6 +8,20 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Added
+
+- Row spacing: ☰ > Row Spacing > Compact or Comfortable (the new default,
+  roomier rows). Saved as `density`; every window follows at once.
+- Empty states: an empty folder, empty Trash, Starred or Recent with nothing
+  in it, and a search with no results say so in the middle of the view,
+  with a hint.
+- While files are dragged over the view, the folder they would land in is
+  outlined and a label says what the drop does ("Move to Projects", "Copy
+  here").
+- Short animations: the list fades in when a folder opens, menus fade in,
+  and the sidebar slides when it collapses or expands. They take 100-180
+  ms, never delay anything, and follow GTK's animation setting.
+
 ## [0.2.1] - 2026-12-08
 
 ### Changed

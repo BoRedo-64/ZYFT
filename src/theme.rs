@@ -583,6 +583,14 @@ window.zyft columnview > listview > row:selected:focus-within {
   background: alpha(@zy_accent, 0.30);
 }
 window.zyft columnview > listview > row > cell { border: none; }
+window.zyft columnview > listview > row.zyft-drop-row,
+window.zyft gridview > child.zyft-drop-row {
+  background: alpha(@zy_accent, 0.22); box-shadow: inset 0 0 0 2px @zy_accent;
+}
+.zyft-drop-hint { background: @zy_accent; color: @zy_bg; }
+.zyft-empty-icon { color: @zy_accent; opacity: 0.45; }
+.zyft-empty-title { color: @zy_fg; opacity: 0.85; }
+.zyft-empty-hint { color: @zy_muted; opacity: 1; }
 .zyft-meta { color: @zy_muted; font-feature-settings: "tnum"; }
 .zyft-meta.dim-label, .zyft-crumb-sep.dim-label { opacity: 1; }
 row:selected .zyft-meta { color: @zy_fg_dim; }

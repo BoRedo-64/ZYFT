@@ -288,6 +288,13 @@ pub(super) fn plain_model(layout: Layout) -> gio::Menu {
 pub(super) fn attach(popover: &gtk::PopoverMenu, layout: Layout) {
     ensure_css();
     popover.add_css_class("zyft-menu");
+    // A quick fade in on each popup.
+    let fade = crate::anim::Slot::default();
+    popover.connect_map(move |popover| {
+        if let Some(child) = popover.child() {
+            fade.fade_in(&child, 0.0, 110);
+        }
+    });
     for (id, block) in layout {
         let widget: gtk::Widget = match block {
             Block::Strip(rows) => {

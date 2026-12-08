@@ -3,6 +3,7 @@
 //! App setup: single instance (`dev.zyft.Zyft`), `--daemon` resident mode,
 //! command line handling and global keybindings.
 
+mod anim;
 mod clipboard;
 mod config;
 mod dialogs;
@@ -94,6 +95,32 @@ fn main() -> glib::ExitCode {
         let show_hidden =
             gio::SimpleAction::new_stateful("show-hidden", None, &config.show_hidden.to_variant());
         app.add_action(&show_hidden);
+        // List row spacing (☰ > Compact / Comfortable), the same everywhere.
+        let density = gio::SimpleAction::new_stateful(
+            "density",
+            Some(glib::VariantTy::STRING),
+            &if config.compact {
+                "compact"
+            } else {
+                "comfortable"
+            }
+            .to_variant(),
+        );
+        view::list::set_density(config.compact);
+        density.connect_activate(|action, value| {
+            let Some(value) = value.and_then(|v| v.get::<String>()) else {
+                return;
+            };
+            if action.state().and_then(|s| s.get::<String>()).as_deref() == Some(&value) {
+                return;
+            }
+            action.set_state(&value.to_variant());
+            view::list::set_density(value == "compact");
+            config::schedule_save("density", format!("\"{value}\""), |msg| {
+                tracing::warn!("{msg}");
+            });
+        });
+        app.add_action(&density);
         config::set_view_prefs(config.view_prefs());
         config::set_columns(config.columns.clone().unwrap_or_default());
         sidebar::set_collapsed(config.sidebar_collapsed);

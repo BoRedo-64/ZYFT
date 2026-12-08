@@ -5,8 +5,14 @@
 //! Like Nautilus: a drop moves within one filesystem and copies across
 //! filesystems; Ctrl forces copy, Shift forces move. Conflicts ask, as for
 //! paste.
+//!
+//! While files are dragged over the view, the folder under the pointer is
+//! outlined and a hint at the bottom says what the drop will do ("Move to
+//! Projects", "Copy here"). Whether a drop moves needs one filesystem
+//! query per destination, made when the pointer reaches a new one and
+//! remembered for the rest of the drag.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -37,16 +43,34 @@ impl ZyftWindow {
             gdk::FileList::static_type(),
             gdk::DragAction::COPY | gdk::DragAction::MOVE,
         );
+        // The dragged files are known during the drag (for the hint).
+        target.set_preload(true);
         let forced: Rc<Cell<Option<bool>>> = Rc::default();
         let f = forced.clone();
-        target.connect_motion(move |target, _, _| {
+        let weak = Rc::downgrade(self);
+        target.connect_motion(move |target, x, y| {
             let state = target.current_event_state();
             let force = forced_cut(state);
             f.set(force);
-            if force == Some(false) {
+            let files = dragged(target);
+            let Some(this) = weak.upgrade() else {
+                return gdk::DragAction::MOVE;
+            };
+            let (dest, row) = this.drop_destination(&files, x, y);
+            this.drop_hint.highlight(row);
+            let cut = force.or_else(|| this.drop_hint.same_fs(&files, &dest));
+            this.drop_hint
+                .describe(&files, &dest, &this.location.borrow(), cut);
+            if cut == Some(false) {
                 gdk::DragAction::COPY
             } else {
                 gdk::DragAction::MOVE
+            }
+        });
+        let weak = Rc::downgrade(self);
+        target.connect_leave(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.drop_hint.clear();
             }
         });
         let weak = Rc::downgrade(self);
@@ -54,26 +78,44 @@ impl ZyftWindow {
             let Some(this) = weak.upgrade() else {
                 return false;
             };
+            this.drop_hint.clear();
             let Ok(list) = value.get::<gdk::FileList>() else {
                 return false;
             };
             let files = list.files();
-            // Onto a folder item (not one being dragged): into it.
-            let under = this
-                .list
-                .widget
-                .pick(x, y, gtk::PickFlags::DEFAULT)
-                .and_then(|w| this.list.position_for_widget(&w))
-                .and_then(|p| this.model.sorted.item(p))
-                .and_downcast::<gio::FileInfo>()
-                .filter(model::is_dir)
-                .map(|i| model::file_of(&i, &this.location.borrow()))
-                .filter(|f| !files.iter().any(|d| d.equal(f)));
-            let dest = under.unwrap_or_else(|| this.location.borrow().clone());
+            let (dest, _) = this.drop_destination(&files, x, y);
             this.drop_files(files, dest, forced.get());
             true
         });
         self.list.widget.add_controller(target);
+    }
+
+    /// Where a drop at (x, y) goes: onto a folder item (not one being
+    /// dragged), into it, with its row; else the folder shown.
+    fn drop_destination(
+        &self,
+        files: &[gio::File],
+        x: f64,
+        y: f64,
+    ) -> (gio::File, Option<gtk::Widget>) {
+        let picked = self.list.widget.pick(x, y, gtk::PickFlags::DEFAULT);
+        let folder = picked
+            .as_ref()
+            .and_then(|w| self.list.position_for_widget(w))
+            .and_then(|p| self.model.sorted.item(p))
+            .and_then(|item| {
+                item.downcast_ref::<gtk::TreeListRow>()
+                    .and_then(gtk::TreeListRow::item)
+                    .or(Some(item))
+            })
+            .and_downcast::<gio::FileInfo>()
+            .filter(model::is_dir)
+            .map(|i| model::file_of(&i, &self.location.borrow()))
+            .filter(|f| !files.iter().any(|d| d.equal(f)));
+        match folder {
+            Some(folder) => (folder, picked.and_then(|w| item_widget(&w))),
+            None => (self.location.borrow().clone(), None),
+        }
     }
 
     /// Copies or moves dropped `files` into `dest`. `forced_cut`: Some(true)
@@ -133,4 +175,180 @@ async fn same_filesystem(a: &gio::File, b: &gio::File) -> bool {
         }
         _ => false, // unknown: copy, which never loses the source
     }
+}
+
+/// The files being dragged, once GTK has loaded them (`preload`).
+fn dragged(target: &gtk::DropTarget) -> Vec<gio::File> {
+    target
+        .value()
+        .and_then(|v| v.get::<gdk::FileList>().ok())
+        .map(|l| l.files())
+        .unwrap_or_default()
+}
+
+/// The list row or icon tile that `widget` is part of.
+fn item_widget(widget: &gtk::Widget) -> Option<gtk::Widget> {
+    let mut w = Some(widget.clone());
+    while let Some(c) = w {
+        let name = c.css_name();
+        if name == "row" || name == "child" {
+            return Some(c);
+        }
+        w = c.parent();
+    }
+    None
+}
+
+/// The outline on the folder under the pointer and the hint at the
+/// bottom of the view, while files are dragged over it.
+pub(super) struct DropHint {
+    pub(super) revealer: gtk::Revealer,
+    icon: gtk::Image,
+    label: gtk::Label,
+    row: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
+    /// Destination URI -> whether a drop there moves (same filesystem).
+    fs_cache: Rc<RefCell<Vec<(String, bool)>>>,
+    /// Destinations being queried.
+    asking: Rc<RefCell<Vec<String>>>,
+}
+
+impl DropHint {
+    pub(super) fn new() -> Self {
+        let icon = gtk::Image::new();
+        let label = gtk::Label::new(None);
+        let pill = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        pill.append(&icon);
+        pill.append(&label);
+        pill.add_css_class("zyft-drop-hint");
+        let revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::Crossfade)
+            .transition_duration(120)
+            .child(&pill)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::End)
+            .margin_bottom(18)
+            .can_target(false)
+            .build();
+        ensure_css();
+        Self {
+            revealer,
+            icon,
+            label,
+            row: RefCell::default(),
+            fs_cache: Rc::default(),
+            asking: Rc::default(),
+        }
+    }
+
+    /// Outlines `row` (and no other).
+    fn highlight(&self, row: Option<gtk::Widget>) {
+        let old = self.row.borrow().as_ref().and_then(glib::WeakRef::upgrade);
+        if old == row {
+            return;
+        }
+        if let Some(old) = old {
+            old.remove_css_class("zyft-drop-row");
+        }
+        if let Some(row) = &row {
+            row.add_css_class("zyft-drop-row");
+        }
+        self.row.replace(row.map(|r| r.downgrade()));
+    }
+
+    /// Whether dropping `files` into `dest` moves them, if known; asks
+    /// (once per destination) otherwise, and the next motion has it.
+    fn same_fs(&self, files: &[gio::File], dest: &gio::File) -> Option<bool> {
+        let first = files.first()?;
+        let uri = dest.uri().to_string();
+        if let Some((_, same)) = self.fs_cache.borrow().iter().find(|(u, _)| *u == uri) {
+            return Some(*same);
+        }
+        if self.asking.borrow().contains(&uri) {
+            return None;
+        }
+        self.asking.borrow_mut().push(uri.clone());
+        let (cache, asking) = (self.fs_cache.clone(), self.asking.clone());
+        let (first, dest) = (first.clone(), dest.clone());
+        glib::spawn_future_local(async move {
+            let same = same_filesystem(&first, &dest).await;
+            asking.borrow_mut().retain(|u| *u != uri);
+            cache.borrow_mut().push((uri, same));
+        });
+        None
+    }
+
+    /// Shows what dropping `files` on `dest` does; nothing when it would
+    /// leave them where they are.
+    fn describe(
+        &self,
+        files: &[gio::File],
+        dest: &gio::File,
+        shown: &gio::File,
+        cut: Option<bool>,
+    ) {
+        let stays = !files.is_empty()
+            && files
+                .iter()
+                .all(|f| f.parent().is_some_and(|p| p.equal(dest)));
+        if stays {
+            self.revealer.set_reveal_child(false);
+            return;
+        }
+        let (icon, text) = if dest.path().is_none() {
+            ("action-unavailable-symbolic", "Cannot drop here".to_owned())
+        } else {
+            let verb = if cut == Some(false) { "Copy" } else { "Move" };
+            let icon = if cut == Some(false) {
+                "edit-copy-symbolic"
+            } else {
+                "go-jump-symbolic"
+            };
+            if dest.equal(shown) {
+                (icon, format!("{verb} here"))
+            } else {
+                let name = dest
+                    .basename()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (icon, format!("{verb} to {name}"))
+            }
+        };
+        self.icon.set_icon_name(Some(icon));
+        self.label.set_text(&text);
+        self.revealer.set_reveal_child(true);
+    }
+
+    /// The drag left the view or ended.
+    fn clear(&self) {
+        self.highlight(None);
+        self.revealer.set_reveal_child(false);
+        self.fs_cache.borrow_mut().clear();
+    }
+}
+
+/// Outline and hint in any theme (the Omarchy look tints them).
+fn ensure_css() {
+    thread_local! {
+        static LOADED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LOADED.with(|l| l.replace(true)) {
+        return;
+    }
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(
+        "columnview > listview > row.zyft-drop-row, gridview > child.zyft-drop-row { \
+           background: alpha(@theme_selected_bg_color, 0.25); \
+           box-shadow: inset 0 0 0 2px @theme_selected_bg_color; }\n\
+         .zyft-drop-hint { padding: 8px 16px; border-radius: 999px; \
+           background: @theme_selected_bg_color; color: @theme_selected_fg_color; \
+           font-weight: 600; box-shadow: 0 4px 16px alpha(black, 0.3); margin: 8px; }",
+    );
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION - 1,
+    );
 }

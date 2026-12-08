@@ -25,6 +25,9 @@ pub struct Config {
     pub start_dir: Option<PathBuf>,
     /// `view = "list"` or `"grid"`.
     pub view: ViewMode,
+    /// `density = "compact"` packs list rows tighter; the default is
+    /// comfortable.
+    pub compact: bool,
     /// Zoom levels 0..=4 of each view.
     pub list_zoom: Option<u8>,
     pub grid_zoom: Option<u8>,
@@ -235,6 +238,15 @@ fn parse_with_home(text: &str, home: &std::path::Path) -> (Config, Vec<String>) 
                 }
                 _ => warnings.push(format!(
                     "line {}: view must be \"list\" or \"grid\", got {raw}",
+                    n + 1
+                )),
+            },
+            "density" => match parse_value(raw) {
+                Value::Str(s) if s == "compact" || s == "comfortable" => {
+                    config.compact = s == "compact";
+                }
+                _ => warnings.push(format!(
+                    "line {}: density must be \"compact\" or \"comfortable\", got {raw}",
                     n + 1
                 )),
             },
@@ -459,6 +471,14 @@ mod tests {
             (c.view, c.list_zoom, c.grid_zoom),
             (ViewMode::List, None, None)
         );
+    }
+
+    #[test]
+    fn parses_density() {
+        assert!(parse("density = \"compact\"").0.compact);
+        assert!(!parse("density = \"comfortable\"").0.compact);
+        let (c, w) = parse("density = \"tight\"");
+        assert_eq!((c.compact, w.len()), (false, 1));
     }
 
     #[test]

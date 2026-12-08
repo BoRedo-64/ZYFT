@@ -113,6 +113,8 @@ struct Inner {
     expanded_width: Cell<i32>,
     /// Set while the sidebar moves the paned itself.
     resizing: Cell<bool>,
+    /// The collapse / expand slide.
+    slide: crate::anim::Slot,
     entries: RefCell<Vec<Entry>>,
     /// The tab's location; its place (if any) is highlighted.
     current: RefCell<Option<gio::File>>,
@@ -192,6 +194,7 @@ impl Sidebar {
             paned: RefCell::default(),
             expanded_width: Cell::new(DEFAULT_WIDTH),
             resizing: Cell::new(false),
+            slide: crate::anim::Slot::default(),
             entries: RefCell::default(),
             current: RefCell::default(),
             syncing: Cell::new(false),
@@ -389,9 +392,49 @@ impl Inner {
         }
     }
 
-    /// Shows the sidebar collapsed or expanded, as the shared state says.
-    fn apply_collapsed(&self) {
+    /// Shows the sidebar collapsed or expanded, as the shared state says,
+    /// sliding to the new width when it is on screen (160 ms). Collapsing
+    /// shows the icon-only look first, then narrows; expanding widens
+    /// first, then shows the names, so nothing is squeezed on the way.
+    fn apply_collapsed(self: &Rc<Self>) {
         let c = collapsed();
+        let paned = self.paned.borrow().as_ref().and_then(|w| w.upgrade());
+        let Some(paned) = paned else {
+            self.apply_look(c);
+            return;
+        };
+        let from = paned.position();
+        let to = if c {
+            if from > COLLAPSED_WIDTH + 40 {
+                self.expanded_width.set(from);
+            }
+            COLLAPSED_WIDTH
+        } else if from < MIN_WIDTH {
+            self.expanded_width.get()
+        } else {
+            from
+        };
+        if c {
+            self.apply_look(true);
+        }
+        self.resizing.set(true);
+        let (weak, p) = (Rc::downgrade(self), paned.downgrade());
+        self.slide.run(&paned, 160, move |t| {
+            let (Some(inner), Some(paned)) = (weak.upgrade(), p.upgrade()) else {
+                return;
+            };
+            paned.set_position(from + (f64::from(to - from) * t).round() as i32);
+            if t >= 1.0 {
+                if !c {
+                    inner.apply_look(false);
+                }
+                inner.resizing.set(false);
+            }
+        });
+    }
+
+    /// The collapsed or expanded look, without the width.
+    fn apply_look(&self, c: bool) {
         if c {
             self.root.add_css_class("collapsed");
         } else {
@@ -415,26 +458,16 @@ impl Inner {
         } else {
             gtk::Align::Fill
         });
-        self.apply_rows();
-        let paned = self.paned.borrow().as_ref().and_then(|w| w.upgrade());
-        if let Some(paned) = paned {
-            self.resizing.set(true);
-            if c {
-                if paned.position() > COLLAPSED_WIDTH + 40 {
-                    self.expanded_width.set(paned.position());
-                }
-                paned.set_position(COLLAPSED_WIDTH);
-            } else if paned.position() < MIN_WIDTH {
-                paned.set_position(self.expanded_width.get());
-            }
-            self.resizing.set(false);
-        }
+        self.apply_rows_as(c);
     }
 
     /// Collapsed rows show only their icon, centered, with the name as
     /// tooltip; expanded rows show the name and the location as tooltip.
     fn apply_rows(&self) {
-        let c = collapsed();
+        self.apply_rows_as(collapsed());
+    }
+
+    fn apply_rows_as(&self, c: bool) {
         let entries = self.entries.borrow();
         for (i, entry) in entries.iter().enumerate() {
             let Some(row) = i32::try_from(i).ok().and_then(|i| self.row_at(i)) else {

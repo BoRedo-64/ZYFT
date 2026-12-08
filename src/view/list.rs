@@ -91,6 +91,7 @@ impl FileList {
             .reorderable(false)
             .build();
         column_view.add_css_class("data-table");
+        column_view.add_css_class("zyft-files");
         let hub = RowRefreshHub::new();
         let name_cells: NameCells = Rc::default();
         let tree: Tree = Rc::default();
@@ -1016,6 +1017,38 @@ fn ensure_zoom_css() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+}
+
+/// Row spacing of every list, app-wide: one stylesheet swapped when the
+/// density changes, so rows need no work of their own.
+pub fn set_density(compact: bool) {
+    thread_local! {
+        static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    }
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    // Row height comes from the row's minimum height (the theme's is
+    // about 28 px) and the cells' padding: both set here.
+    let (min, pad) = if compact { (0, 2) } else { (36, 4) };
+    let css = format!(
+        "columnview.zyft-files > listview > row {{ min-height: {min}px; }}\n\
+         columnview.zyft-files > listview > row > cell {{ \
+           padding-top: {pad}px; padding-bottom: {pad}px; }}"
+    );
+    PROVIDER.with(|p| {
+        let mut p = p.borrow_mut();
+        let provider = p.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            provider
+        });
+        provider.load_from_string(&css);
+    });
 }
 
 /// Optional list columns: (key, title, width). The title lowercased is

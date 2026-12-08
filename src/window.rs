@@ -22,6 +22,7 @@ mod batch_rename;
 mod composition;
 mod create;
 mod dnd;
+mod empty;
 mod extras;
 mod fileops;
 mod menus;
@@ -121,6 +122,12 @@ pub struct ZyftWindow {
     listing_started: Cell<bool>,
     /// When the current listing started, for the `list_ms` log line.
     listing_since: Rc<Cell<Option<Instant>>>,
+    /// Shown over the list when there is nothing in it.
+    empty: empty::EmptyState,
+    /// Shown over the list while files are dragged over it.
+    drop_hint: dnd::DropHint,
+    /// The list fading in when a folder opens.
+    list_fade: crate::anim::Slot,
     /// Watches the current folder: its children change (batched into
     /// `batch`), or the folder itself is deleted or renamed.
     monitor: RefCell<Option<gio::FileMonitor>>,
@@ -361,8 +368,18 @@ impl ZyftWindow {
         // The status bar sits under the file view, next to the sidebar
         // (which runs the full height).
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // Over the list: the empty state and the drop hint, neither of
+        // which takes clicks.
+        let empty = empty::EmptyState::new();
+        let drop_hint = dnd::DropHint::new();
+        let overlay = gtk::Overlay::builder()
+            .child(&list.widget)
+            .vexpand(true)
+            .build();
+        overlay.add_overlay(&empty.revealer);
+        overlay.add_overlay(&drop_hint.revealer);
         list.widget.set_vexpand(true);
-        content.append(&list.widget);
+        content.append(&overlay);
         let status_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
         status_sep.add_css_class("zyft-status-sep");
         content.append(&status_sep);
@@ -449,6 +466,9 @@ impl ZyftWindow {
             model,
             listing_started: Cell::new(false),
             listing_since,
+            empty,
+            drop_hint,
+            list_fade: crate::anim::Slot::default(),
             monitor: RefCell::new(None),
             batch: RefCell::default(),
             batch_scheduled: Cell::new(false),
@@ -552,6 +572,9 @@ impl ZyftWindow {
         let location = self.location.borrow().clone();
         self.listing_since.set(Some(Instant::now()));
         self.list.begin_load();
+        // A short fade as the new folder's items come in; nothing waits
+        // for it.
+        self.list_fade.fade_in(&self.list.widget, 0.35, 140);
         if location.uri() == crate::sidebar::STARRED_URI {
             self.load_starred();
             return;
@@ -576,6 +599,7 @@ impl ZyftWindow {
         }
         self.model.clear();
         self.model.begin_search();
+        self.empty.pending.set(true);
         self.list.set_location_column(true);
         if self.refocus_list.get() {
             self.list.grab_focus();
@@ -615,9 +639,8 @@ impl ZyftWindow {
                 return;
             }
             this.model.add_results(&infos);
-            if infos.is_empty() {
-                this.show_info("No starred files. Right click a file and choose Star.");
-            }
+            this.empty.pending.set(false);
+            this.schedule_empty_update();
         });
     }
 
@@ -894,6 +917,7 @@ impl ZyftWindow {
         self.install_view_actions();
         self.install_search();
         self.install_dnd();
+        self.install_empty_state();
         self.install_network();
         self.install_undo();
         self.install_preview();
@@ -1890,6 +1914,10 @@ fn view_controls() -> gtk::Box {
     zoom.append(Some("Zoom Out"), Some("win.zoom-out"));
     zoom.append(Some("Reset Zoom"), Some("win.zoom-reset"));
     menu.append_section(None, &zoom);
+    let density = gio::Menu::new();
+    density.append(Some("Compact"), Some("app.density::compact"));
+    density.append(Some("Comfortable"), Some("app.density::comfortable"));
+    menu.append_section(Some("Row Spacing"), &density);
     let sort = gio::Menu::new();
     for (label, key) in [
         ("Name", "name"),

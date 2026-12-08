@@ -262,6 +262,16 @@ thumbnail, size and date of the existing and the incoming one.
 Open Terminal Here starts `$TERMINAL`, else `xdg-terminal-exec`, else
 `alacritty`, in the current folder.
 
+While you drag files over the view, the folder they would land in is
+outlined and a label at the bottom says what the drop does ("Move to
+Projects", "Copy here"; hold Ctrl to copy, Shift to move). An empty folder,
+an empty Trash, Starred or Recent with nothing in it, and a search with no
+results each say so in the middle of the view.
+
+Animations are short (100-180 ms) and never hold anything up: the list
+fades in when a folder opens, menus fade in, and the sidebar slides when it
+collapses. They follow GTK's `gtk-enable-animations` setting.
+
 ## Look: Prism (Omarchy theme)
 
 On Omarchy, ZYFT takes its colors from the current theme
@@ -330,6 +340,7 @@ start_dir = "~/Documents"      # folder for `zyft` without PATH
 view = "list"                  # "list" or "grid" (icons); saved on change
 list_zoom = 0                  # 0..4, saved on change
 grid_zoom = 1                  # 0..4, saved on change
+density = "comfortable"        # list row spacing: "comfortable" or "compact"; ☰ > Row Spacing
 columns = "type,owner"         # extra list columns; ☰ > Visible Columns
 theme = "omarchy"              # "omarchy" (default) or "system" (plain GTK)
 glass = true                   # follow Omarchy's window transparency (false: opaque)

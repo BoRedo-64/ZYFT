@@ -169,6 +169,11 @@ impl ZyftWindow {
         self.stop_search();
     }
 
+    /// True while a search is still looking.
+    pub(super) fn search_running(&self) -> bool {
+        self.search.running.borrow().is_some()
+    }
+
     fn stop_search(&self) {
         if let Some(cancel) = self.search.running.take() {
             cancel.cancel();
@@ -246,6 +251,7 @@ impl ZyftWindow {
                         found += infos.len();
                         this.model.add_results(&infos);
                         this.search.running.take();
+                        this.schedule_empty_update();
                         let text = match (found, truncated) {
                             (0, _) => "No results".to_owned(),
                             (n, true) => format!("Showing the first {n} results"),
@@ -258,6 +264,7 @@ impl ZyftWindow {
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         this.search.running.take();
+                        this.schedule_empty_update();
                         return glib::ControlFlow::Break;
                     }
                 }
