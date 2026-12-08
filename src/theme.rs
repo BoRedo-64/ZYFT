@@ -492,7 +492,7 @@ window.zyft headerbar {
 /* Header buttons: small, round and see-through, kept off the window's
    top edge; only hover and the active view show a soft circle / pill. */
 window.zyft headerbar button {
-  min-width: 30px; min-height: 30px; padding: 0 4px; margin: 6px 0;
+  min-width: 34px; min-height: 34px; padding: 0; margin: 0;
   border-radius: 999px; border: none; box-shadow: none;
   background: transparent; color: @zy_fg_dim;
   transition: background-color 150ms ease, color 150ms ease;
@@ -607,6 +607,8 @@ list.zyft-stats-list > row { transition: background-color 160ms ease; }
 list.zyft-stats-list > row:hover { background: alpha(@zy_fg, 0.06); }
 .zyft-stats-current { background: alpha(@zy_accent, 0.08); box-shadow: inset 0 0 0 1px alpha(@zy_accent, 0.35); }
 .zyft-stats-current .zyft-stats-drive-icon { color: @zy_accent; }
+.zyft-props-key { color: @zy_muted; opacity: 1; }
+.zyft-props-name { color: @zy_fg; }
 .zyft-empty-title { color: @zy_fg; opacity: 0.85; }
 .zyft-empty-hint { color: @zy_muted; opacity: 1; }
 .zyft-meta { color: @zy_muted; font-feature-settings: "tnum"; }

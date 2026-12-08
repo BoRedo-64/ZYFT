@@ -1399,17 +1399,29 @@ impl ZyftWindow {
         ));
     }
 
-    /// Properties of the selection, or of the folder shown.
+    /// Ctrl+I: Properties of the selection, or of the folder shown, in
+    /// the side panel (again: closes it).
     fn show_properties(self: &Rc<Self>) {
-        let mut files = self.selected().files;
+        let files = self.properties_targets();
         if files.is_empty() {
-            let location = self.location.borrow().clone();
-            if is_virtual_location(&location) {
-                return;
-            }
-            files.push(location);
+            return;
         }
-        crate::properties::show(self.window.upcast_ref(), files);
+        self.toggle_properties(files);
+    }
+
+    /// What Properties is about: the selection, or else the folder shown
+    /// (nothing in Recent, Starred and the like).
+    pub(super) fn properties_targets(&self) -> Vec<gio::File> {
+        let files = self.selected().files;
+        if !files.is_empty() {
+            return files;
+        }
+        let location = self.location.borrow().clone();
+        if is_virtual_location(&location) {
+            Vec::new()
+        } else {
+            vec![location]
+        }
     }
 
     /// Ctrl+D: bookmarks the current folder, or removes its bookmark.

@@ -158,10 +158,12 @@ a place for Open in New Tab / Window, Rename… and Remove from Bookmarks (on
 bookmarks; an empty name brings back the folder's name), Eject. Star files from the context menu; starred files are listed in
 `~/.local/share/zyft/starred` and shown under Starred with a ★ in the list.
 
-Properties shows type, size (folders are counted live in the background,
-without following links or entering other filesystems), location, dates,
-free space, and for your own files editable permissions (owner / group /
-others access, "allow executing").
+Properties (Ctrl+I) opens in the panel on the right, where Disk Stats
+also lives, and follows the selection while open (nothing selected: the
+folder itself); Ctrl+I again or × closes it. It shows type, size (folders
+are counted live in the background, without following links or entering
+other filesystems), location, dates, free space, and for your own files
+editable permissions (owner / group / others access, "allow running").
 
 Batch rename (F2 on several items) renames with a template
 (`[Original file name]`, `[1, 2, 3]`, `[01, 02, 03]`, `[001, 002, 003]`) or

@@ -336,6 +336,15 @@ impl ZyftWindow {
         let stats = stats::StatsPanel::new();
         header_box.append(&stats.button);
         header_box.append(&view_controls());
+        // Icon buttons keep their own (square) height instead of stretching
+        // to the bar's, so their hover / checked circle stays round.
+        let mut child = header_box.first_child();
+        while let Some(w) = child {
+            if w != *path_stack.upcast_ref::<gtk::Widget>() {
+                w.set_valign(gtk::Align::Center);
+            }
+            child = w.next_sibling();
+        }
 
         // Sidebar + file view area.
         let sidebar_weak = weak.clone();
@@ -1955,6 +1964,8 @@ fn view_controls() -> gtk::Box {
         .menu_model(&menu)
         .build();
 
+    toggles.set_valign(gtk::Align::Center);
+    more.set_valign(gtk::Align::Center);
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     controls.append(&toggles);
     controls.append(&more);

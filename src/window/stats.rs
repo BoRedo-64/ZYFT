@@ -29,7 +29,7 @@ use crate::theme::Kind;
 /// At or above this fraction a drive counts as nearly full (red).
 const NEARLY_FULL: f64 = 0.9;
 /// Width of the kind bar, in pixels.
-const KIND_BAR_WIDTH: f64 = 262.0;
+const KIND_BAR_WIDTH: f64 = 300.0;
 const FS_ATTRS: &str = "filesystem::size,filesystem::free,filesystem::used,filesystem::type";
 
 thread_local! {
@@ -37,7 +37,30 @@ thread_local! {
     static OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
+/// What the side panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Closed,
+    Stats,
+    Properties,
+}
+
+const PAGE_STATS: &str = "stats";
+/// Width of the side panel's pages, in pixels.
+const PANEL_WIDTH: i32 = 360;
+const PAGE_PROPS: &str = "properties";
+
 pub(super) struct StatsPanel {
+    mode: Cell<Side>,
+    /// `win.stats`, whose state follows the Stats page.
+    action: RefCell<Option<gio::SimpleAction>>,
+    stack: gtk::Stack,
+    props_host: gtk::Box,
+    props_close: gtk::Button,
+    /// What the Properties page shows.
+    props_files: RefCell<Vec<gio::File>>,
+    props_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    props_pending: Cell<bool>,
     pub(super) revealer: gtk::Revealer,
     pub(super) button: gtk::ToggleButton,
     ring: gtk::DrawingArea,
@@ -265,7 +288,39 @@ impl StatsPanel {
         let frame = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         frame.add_css_class("zyft-stats-panel");
         frame.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        frame.append(&scrolled);
+        // The Properties page: the same look, filled by `properties.rs`.
+        let props_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        props_page.add_css_class("zyft-stats");
+        let props_top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let props_title = label("zyft-stats-title");
+        props_title.set_text("Properties");
+        props_title.set_hexpand(true);
+        props_top.append(&props_title);
+        let props_close = gtk::Button::from_icon_name("window-close-symbolic");
+        props_close.set_tooltip_text(Some("Close (Ctrl+I)"));
+        props_close.add_css_class("flat");
+        props_close.add_css_class("circular");
+        props_top.append(&props_close);
+        props_page.append(&props_top);
+        let props_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        props_host.set_margin_top(10);
+        props_page.append(&props_host);
+        let props_scrolled = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&props_page)
+            .build();
+
+        let stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(150)
+            .build();
+        // One width for every page and item, wide enough for the widest
+        // (a folder's permission menus), so the panel never changes size.
+        stack.set_size_request(PANEL_WIDTH, -1);
+        stack.add_named(&scrolled, Some(PAGE_STATS));
+        stack.add_named(&props_scrolled, Some(PAGE_PROPS));
+        frame.append(&stack);
         let revealer = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::SlideLeft)
             .transition_duration(200)
@@ -276,6 +331,14 @@ impl StatsPanel {
             .build();
 
         StatsPanel {
+            mode: Cell::new(if open { Side::Stats } else { Side::Closed }),
+            action: RefCell::default(),
+            stack,
+            props_host,
+            props_close,
+            props_files: RefCell::default(),
+            props_cancel: RefCell::default(),
+            props_pending: Cell::new(false),
             revealer,
             button,
             ring,
@@ -315,8 +378,16 @@ impl StatsPanel {
         }
     }
 
+    /// Stops the Properties page's folder count, if one is running.
+    fn cancel_props(&self) {
+        if let Some(c) = self.props_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The Stats page is showing (so its numbers are kept up to date).
     fn is_open(&self) -> bool {
-        self.revealer.reveals_child()
+        self.mode.get() == Side::Stats
     }
 
     /// Moves the ring to `fraction` (animated) and colors it.
@@ -495,6 +566,7 @@ impl StatsPanel {
 impl Drop for StatsPanel {
     fn drop(&mut self) {
         self.cancel_scan();
+        self.cancel_props();
     }
 }
 
@@ -536,22 +608,33 @@ impl ZyftWindow {
         let open = OPEN.with(Cell::get);
         let action = gio::SimpleAction::new_stateful("stats", None, &open.to_variant());
         let weak = Rc::downgrade(self);
-        action.connect_activate(move |action, _| {
+        action.connect_activate(move |_, _| {
             let Some(this) = weak.upgrade() else { return };
-            let on = !action
-                .state()
-                .and_then(|s| s.get::<bool>())
-                .unwrap_or(false);
-            action.set_state(&on.to_variant());
-            OPEN.with(|o| o.set(on));
-            this.stats.revealer.set_reveal_child(on);
-            if on {
-                this.refresh_stats();
+            let to = if this.stats.mode.get() == Side::Stats {
+                Side::Closed
             } else {
-                this.stats.cancel_scan();
-            }
+                Side::Stats
+            };
+            this.set_side(to);
         });
         self.add_action(&action);
+        self.stats.action.replace(Some(action));
+
+        let weak = Rc::downgrade(self);
+        self.stats.props_close.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.set_side(Side::Closed);
+            }
+        });
+
+        // The Properties page follows the selection.
+        let weak = Rc::downgrade(self);
+        self.model
+            .selection
+            .connect_selection_changed(move |_, _, _| {
+                let Some(this) = weak.upgrade() else { return };
+                this.schedule_properties_follow();
+            });
 
         let weak = Rc::downgrade(self);
         self.stats.refresh.connect_clicked(move |_| {
@@ -611,6 +694,93 @@ impl ZyftWindow {
             });
     }
 
+    /// Switches the side panel to `to` (sliding it in or out).
+    pub(super) fn set_side(self: &Rc<Self>, to: Side) {
+        let s = &self.stats;
+        let from = s.mode.replace(to);
+        if from == to {
+            return;
+        }
+        if from == Side::Stats {
+            s.cancel_scan();
+        }
+        if from == Side::Properties {
+            s.cancel_props();
+            s.props_files.borrow_mut().clear();
+        }
+        if let Some(action) = s.action.borrow().as_ref() {
+            action.set_state(&(to == Side::Stats).to_variant());
+        }
+        if to != Side::Properties {
+            OPEN.with(|o| o.set(to == Side::Stats));
+        }
+        match to {
+            Side::Stats => s.stack.set_visible_child_name(PAGE_STATS),
+            Side::Properties => s.stack.set_visible_child_name(PAGE_PROPS),
+            Side::Closed => {}
+        }
+        s.revealer.set_reveal_child(to != Side::Closed);
+        match to {
+            Side::Stats => self.refresh_stats(),
+            Side::Closed => self.focus_list(),
+            Side::Properties => {}
+        }
+    }
+
+    /// Ctrl+I: shows `files` in the Properties panel, or closes it when it
+    /// already shows them.
+    pub(super) fn toggle_properties(self: &Rc<Self>, files: Vec<gio::File>) {
+        let s = &self.stats;
+        if s.mode.get() == Side::Properties && same_files(&s.props_files.borrow(), &files) {
+            self.set_side(Side::Closed);
+            return;
+        }
+        self.set_side(Side::Properties);
+        self.fill_properties(files);
+    }
+
+    fn fill_properties(self: &Rc<Self>, files: Vec<gio::File>) {
+        let s = &self.stats;
+        s.cancel_props();
+        while let Some(c) = s.props_host.first_child() {
+            s.props_host.remove(&c);
+        }
+        if files.is_empty() {
+            let empty = label("zyft-stats-sub");
+            empty.set_text("Select an item to see its properties.");
+            empty.set_wrap(true);
+            s.props_host.append(&empty);
+        } else {
+            let cancel = Arc::new(AtomicBool::new(false));
+            s.props_cancel.replace(Some(cancel.clone()));
+            let body = crate::properties::build(files.clone(), cancel);
+            s.props_host.append(&body);
+            crate::anim::Slot::default().fade_in(&body, 0.0, 140);
+        }
+        s.props_files.replace(files);
+    }
+
+    /// While the Properties panel is open: show what is selected now (or
+    /// the folder), once the selection settles.
+    pub(super) fn schedule_properties_follow(self: &Rc<Self>) {
+        let s = &self.stats;
+        if s.mode.get() != Side::Properties || s.props_pending.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(120), move || {
+            let Some(this) = weak.upgrade() else { return };
+            this.stats.props_pending.set(false);
+            if this.stats.mode.get() != Side::Properties {
+                return;
+            }
+            let files = this.properties_targets();
+            if !same_files(&this.stats.props_files.borrow(), &files) {
+                this.fill_properties(files);
+            }
+        });
+    }
+
     /// Scrolls to and selects the item `name` of the folder.
     fn reveal_child_named(self: &Rc<Self>, name: &std::ffi::OsStr) {
         let view = &self.model.sorted;
@@ -631,6 +801,7 @@ impl ZyftWindow {
 
     /// Counts everything again for the current folder (when open).
     pub(super) fn refresh_stats(self: &Rc<Self>) {
+        self.schedule_properties_follow();
         let s = &self.stats;
         if !s.is_open() {
             return;
@@ -833,6 +1004,10 @@ impl ZyftWindow {
     }
 }
 
+fn same_files(a: &[gio::File], b: &[gio::File]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.equal(y))
+}
+
 fn drive_row(
     m: &Mount,
     total: u64,
@@ -923,13 +1098,16 @@ fn ensure_css() {
     };
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
-        ".zyft-stats { padding: 12px 14px 18px 14px; min-width: 292px; }
+        ".zyft-stats { padding: 12px 14px 18px 14px; }
 .zyft-stats-title { font-weight: 800; font-size: 1.15em; }
 .zyft-stats-heading { font-size: 0.74em; font-weight: 700; letter-spacing: 0.1em;
   opacity: 0.55; margin: 16px 4px 6px 4px; }
 .zyft-stats-subheading { font-size: 0.8em; font-weight: 700; opacity: 0.6; }
 .zyft-stats-card { border-radius: 14px; padding: 14px; background: alpha(@theme_fg_color, 0.05); }
 .zyft-stats-name { font-weight: 700; }
+.zyft-props-header { padding: 18px 14px 16px 14px; }
+.zyft-props-name { font-weight: 800; font-size: 1.15em; }
+.zyft-props-key { font-size: 0.86em; opacity: 0.6; }
 .zyft-stats-sub { font-size: 0.86em; opacity: 0.6; }
 .zyft-stats-note { font-size: 0.8em; opacity: 0.45; }
 .zyft-stats-value { font-feature-settings: \"tnum\"; font-weight: 600; }
