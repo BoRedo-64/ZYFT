@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/BoRedo-64/ZYFT" alt="MIT license"></a>
 </p>
 
-<p align="center"><img src="docs/screenshots/main.png" alt="ZYFT showing a Downloads folder in the Tokyo Night theme"></p>
+<p align="center"><img src="docs/screenshots/main.png" alt="ZYFT showing a Downloads folder, with the sidebar collapsed to icons, in the Tokyo Night theme"></p>
 
 ## Highlights
 
@@ -30,16 +30,20 @@
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/icon-view.png" alt="Icon view with image thumbnails"></td>
-    <td><img src="docs/screenshots/split-view.png" alt="Split view with two panes"></td>
+    <td><img src="docs/screenshots/sidebar-expanded.png" alt="Icon view with the full sidebar"></td>
+    <td><img src="docs/screenshots/context-menu.png" alt="The right-click menu: icon buttons, then the most used items, the rest under More"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/theme-gruvbox.png" alt="Gruvbox theme"></td>
-    <td><img src="docs/screenshots/theme-catppuccin-latte.png" alt="Catppuccin Latte light theme"></td>
+    <td align="center">Icon view with the full sidebar (F9)</td>
+    <td align="center">Right-click menu</td>
   </tr>
   <tr>
-    <td align="center">Icon view and split view</td>
-    <td align="center">Gruvbox and Catppuccin Latte themes</td>
+    <td><img src="docs/screenshots/properties.png" alt="Properties of a PDF in the side panel"></td>
+    <td><img src="docs/screenshots/disk-stats.png" alt="The Disk Stats panel: drive ring, folder size by kind, biggest items"></td>
+  </tr>
+  <tr>
+    <td align="center">Properties in the side panel (Ctrl+I)</td>
+    <td align="center">Disk Stats (Ctrl+Shift+D)</td>
   </tr>
 </table>
 
@@ -47,13 +51,13 @@
 
 ### From a release (no Rust needed)
 
-Download the latest `zyft-X.Y.Z-x86_64-linux.tar.gz` from
-[Releases](https://github.com/BoRedo-64/ZYFT/releases/latest), then:
+The latest release is **v0.3.0** ([all releases](https://github.com/BoRedo-64/ZYFT/releases)):
 
 ```sh
 sudo pacman -S --needed gtk4
-tar xzf zyft-*-x86_64-linux.tar.gz
-cd zyft-*-x86_64-linux
+curl -LO https://github.com/BoRedo-64/ZYFT/releases/download/v0.3.0/zyft-0.3.0-x86_64-linux.tar.gz
+tar xzf zyft-0.3.0-x86_64-linux.tar.gz
+cd zyft-0.3.0-x86_64-linux
 make install BINARY=./zyft   # into ~/.local (PREFIX=/usr/local for all users)
 ```
 

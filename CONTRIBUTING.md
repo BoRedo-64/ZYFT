@@ -48,8 +48,9 @@ ZYFT follows [Semantic Versioning](https://semver.org/).
 1. Bump `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`.
 2. In `CHANGELOG.md`, rename `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD`, add a
    new empty `[Unreleased]`, and update the links at the bottom.
-3. Commit (`Release vX.Y.Z`), then `git tag vX.Y.Z && git push --follow-tags`.
-4. The Release workflow builds the tarball and publishes the GitHub release
+3. Update the version in the README's "From a release" install commands.
+4. Commit (`Release vX.Y.Z`), then `git tag vX.Y.Z && git push --follow-tags`.
+5. The Release workflow builds the tarball and publishes the GitHub release
    with the changelog section as notes.
 
 By contributing you agree that your contributions are licensed under the
