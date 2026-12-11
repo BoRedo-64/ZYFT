@@ -531,38 +531,18 @@ impl FileList {
         self.position_for_widget(&focus?)
     }
 
-    /// Position of the row containing `widget` (any widget inside a row,
-    /// e.g. from `pick`, or the row itself), if it is bound to an item.
+    /// Position of the row (list) or tile (grid) containing `widget` (any
+    /// widget inside it, e.g. from `pick`, or the row itself), if it is
+    /// bound to an item. `None` for the view itself (empty space).
     pub fn position_for_widget(&self, widget: &gtk::Widget) -> Option<u32> {
         if !widget.is_ancestor(&self.widget) {
             return None;
         }
-        let cells = self.name_cells.borrow();
-        let lookup = |w: &gtk::Widget| cells.get(w).and_then(|weak| weak.upgrade());
-        // Walk up from the widget; at each level also look one and two
-        // levels down (row -> cell -> our Name cell child).
-        let mut level = Some(widget.clone());
-        while let Some(w) = level {
-            if w == *self.widget.upcast_ref::<gtk::Widget>() {
-                break;
-            }
-            let mut candidates = vec![w.clone()];
-            let mut child = w.first_child();
-            while let Some(c) = child {
-                candidates.push(c.clone());
-                if let Some(grandchild) = c.first_child() {
-                    candidates.push(grandchild);
-                }
-                child = c.next_sibling();
-            }
-            if let Some(item) = candidates.iter().find_map(lookup) {
-                item.item()?;
-                let pos = item.position();
-                return (pos != gtk::INVALID_LIST_POSITION).then_some(pos);
-            }
-            level = w.parent();
-        }
-        None
+        let row = item_of(widget, self.widget.upcast_ref())?;
+        let (_, item) = name_cell(&row, &self.name_cells)?;
+        item.item()?;
+        let pos = item.position();
+        (pos != gtk::INVALID_LIST_POSITION).then_some(pos)
     }
 
     /// Bounds of the visible row (list) or cell (grid) at `pos`, relative
@@ -1005,13 +985,30 @@ fn hit(root: &gtk::Widget, x: f64, y: f64) -> Hit {
         let Some(parent) = w.parent() else {
             return Hit::Other;
         };
-        let item = (name == "row" && parent.css_name() == "listview")
-            || (name == "child" && parent.css_name() == "gridview");
-        if item {
+        if is_item(&w, &parent) {
             return Hit::Item(w);
         }
         w = parent;
     }
+}
+
+/// The row (list) or tile (grid) that `widget` is or is in, below `root`.
+fn item_of(widget: &gtk::Widget, root: &gtk::Widget) -> Option<gtk::Widget> {
+    let mut w = widget.clone();
+    while w != *root {
+        let parent = w.parent()?;
+        if is_item(&w, &parent) {
+            return Some(w);
+        }
+        w = parent;
+    }
+    None
+}
+
+/// True if `w` (a child of `parent`) is a list row or an icon tile.
+fn is_item(w: &gtk::Widget, parent: &gtk::Widget) -> bool {
+    let (name, parent) = (w.css_name(), parent.css_name());
+    (name == "row" && parent == "listview") || (name == "child" && parent == "gridview")
 }
 
 /// Items inside the selection box look selected while dragging.

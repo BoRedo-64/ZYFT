@@ -13,6 +13,10 @@ While the version is 0.x, minor releases may change behavior or config keys.
 - Dragging a file or folder no longer starts a selection box as well: the
   box only starts from empty space, and a drag that starts on an item
   (any column of its row, or anywhere on its tile) drags the item.
+- In the icon view, empty space below or beside the icons no longer counts
+  as the first icon: dropping files there puts them in the folder shown
+  (not into the first folder), right click shows the folder's menu, and
+  middle click does nothing.
 
 ## [0.3.0] - 2026-12-08
 
