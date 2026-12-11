@@ -1,6 +1,6 @@
 [package]
 name = "zyft"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Fast, lightweight GTK4 file manager for Omarchy"
 authors = ["BoRedo-64"]
