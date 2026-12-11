@@ -51,13 +51,13 @@
 
 ### From a release (no Rust needed)
 
-The latest release is **v0.3.0** ([all releases](https://github.com/BoRedo-64/ZYFT/releases)):
+The latest release is **v0.3.1** ([all releases](https://github.com/BoRedo-64/ZYFT/releases)):
 
 ```sh
 sudo pacman -S --needed gtk4
-curl -LO https://github.com/BoRedo-64/ZYFT/releases/download/v0.3.0/zyft-0.3.0-x86_64-linux.tar.gz
-tar xzf zyft-0.3.0-x86_64-linux.tar.gz
-cd zyft-0.3.0-x86_64-linux
+curl -LO https://github.com/BoRedo-64/ZYFT/releases/download/v0.3.1/zyft-0.3.1-x86_64-linux.tar.gz
+tar xzf zyft-0.3.1-x86_64-linux.tar.gz
+cd zyft-0.3.1-x86_64-linux
 make install BINARY=./zyft   # into ~/.local (PREFIX=/usr/local for all users)
 ```
 
