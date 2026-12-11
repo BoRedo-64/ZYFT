@@ -8,6 +8,12 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Fixed
+
+- Dragging a file or folder no longer starts a selection box as well: the
+  box only starts from empty space, and a drag that starts on an item
+  (any column of its row, or anywhere on its tile) drags the item.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

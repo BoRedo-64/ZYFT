@@ -110,14 +110,7 @@ impl FileList {
 
         let name_col = gtk::ColumnViewColumn::builder()
             .title("Name")
-            .factory(&name_factory(
-                &hub,
-                &name_cells,
-                &list_zoom,
-                &thumbs,
-                &drag_files,
-                &tree,
-            ))
+            .factory(&name_factory(&hub, &name_cells, &list_zoom, &thumbs, &tree))
             .sorter(&model::name_sorter())
             .expand(true)
             .resizable(true)
@@ -191,18 +184,16 @@ impl FileList {
             .build();
 
         let grid_view = gtk::GridView::builder()
-            .factory(&grid_factory(
-                &hub,
-                &name_cells,
-                &grid_zoom,
-                &thumbs,
-                &drag_files,
-            ))
+            .factory(&grid_factory(&hub, &name_cells, &grid_zoom, &thumbs))
             .max_columns(64)
             .enable_rubberband(true)
             .build();
-        // Drag a box to select several items.
+        // Drag a box to select several items (from empty space only, see
+        // the press handler below).
         column_view.set_enable_rubberband(true);
+        // Drag an item, from anywhere on its row or tile, to move it.
+        add_drag_source(column_view.upcast_ref(), &name_cells, &drag_files);
+        add_drag_source(grid_view.upcast_ref(), &name_cells, &drag_files);
         let grid_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .hexpand(true)
@@ -255,6 +246,11 @@ impl FileList {
         // theme does not draw that state, so `ensure_rubberband_css` does.
         // A plain click on empty space clears the selection first, so a new
         // box does not show the old selection meanwhile.
+        //
+        // The box only starts on empty space: a drag that starts on an item
+        // drags the item. GTK would start both at once (the item's drag
+        // source does not claim the pointer), so the box is switched on or
+        // off at each press, before the view sees the press.
         let press = gtk::GestureClick::builder()
             .button(gtk::gdk::BUTTON_PRIMARY)
             .propagation_phase(gtk::PropagationPhase::Capture)
@@ -262,13 +258,21 @@ impl FileList {
         let selection: Rc<RefCell<Option<gtk::SelectionModel>>> = Rc::default();
         // Weak: the gesture belongs to the stack.
         let (stack, sel) = (widget.downgrade(), selection.clone());
+        let (list, grid) = (column_view.downgrade(), grid_view.downgrade());
         press.connect_pressed(move |gesture, _, x, y| {
             let Some(stack) = stack.upgrade() else { return };
             ensure_rubberband_css();
+            let empty = on_empty_space(&stack, x, y);
+            if let Some(list) = list.upgrade() {
+                list.set_enable_rubberband(empty);
+            }
+            if let Some(grid) = grid.upgrade() {
+                grid.set_enable_rubberband(empty);
+            }
             let state = gesture.current_event_state();
             let modifiers =
                 gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
-            if !state.intersects(modifiers) && on_empty_space(&stack, x, y) {
+            if !state.intersects(modifiers) && empty {
                 if let Some(model) = sel.borrow().as_ref() {
                     model.unselect_all();
                 }
@@ -690,7 +694,6 @@ fn name_factory(
     cells: &NameCells,
     zoom: &Rc<Cell<u8>>,
     thumbs: &Rc<Thumbs>,
-    drag: &DragFiles,
     tree: &Tree,
 ) -> gtk::SignalListItemFactory {
     let register = cells.clone();
@@ -730,7 +733,6 @@ fn name_factory(
         })
     };
     let on_move = attach.clone();
-    let drag = drag.clone();
     let (bind_zoom, thumbs) = (zoom.clone(), thumbs.clone());
     let zoom = zoom.clone();
     let factory = live_factory(
@@ -757,7 +759,6 @@ fn name_factory(
             item.set_child(Some(&expander));
             let on_move = on_move.clone();
             item.connect_position_notify(move |item| on_move(item));
-            add_drag_source(row.upcast_ref(), item.downgrade(), &drag);
             register
                 .borrow_mut()
                 .insert(expander.upcast(), item.downgrade());
@@ -810,10 +811,8 @@ fn grid_factory(
     cells: &NameCells,
     zoom: &Rc<Cell<u8>>,
     thumbs: &Rc<Thumbs>,
-    drag: &DragFiles,
 ) -> gtk::SignalListItemFactory {
     let register = cells.clone();
-    let drag = drag.clone();
     let (bind_zoom, thumbs) = (zoom.clone(), thumbs.clone());
     let zoom = zoom.clone();
     let factory = live_factory(
@@ -839,7 +838,6 @@ fn grid_factory(
             icon.set_pixel_size(GRID_ICON[level]);
             cell.set_width_request(GRID_WIDTH[level]);
             item.set_child(Some(&cell));
-            add_drag_source(cell.upcast_ref(), item.downgrade(), &drag);
             register
                 .borrow_mut()
                 .insert(cell.upcast(), item.downgrade());
@@ -866,30 +864,64 @@ fn grid_factory(
     factory
 }
 
-/// Dragging an item drags the selected files (to folders, the sidebar,
-/// other tabs, windows and apps).
-fn add_drag_source(widget: &gtk::Widget, item: glib::WeakRef<gtk::ListItem>, drag: &DragFiles) {
+/// Dragging an item, from anywhere on its row (any column) or tile, drags
+/// the selected files (to folders, the sidebar, other tabs, windows and
+/// apps). One source on the whole `view`; a drag from empty space is left
+/// to the selection box.
+fn add_drag_source(view: &gtk::Widget, cells: &NameCells, drag: &DragFiles) {
     let source = gtk::DragSource::new();
     source.set_actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE);
-    let drag = drag.clone();
-    source.connect_prepare(move |_, _, _| {
-        let item = item.upgrade()?;
+    // What the drag icon shows: the dragged item's icon and name.
+    let icon: Rc<RefCell<Option<gtk::Widget>>> = Rc::default();
+    let (cells, drag, picked) = (cells.clone(), drag.clone(), icon.clone());
+    source.connect_prepare(move |source, x, y| {
+        let Hit::Item(row) = hit(&source.widget()?, x, y) else {
+            return None;
+        };
+        let (cell, item) = name_cell(&row, &cells)?;
         item.item()?;
-        let files = drag.borrow().as_ref().map(|f| f(item.position()))?;
+        let pos = item.position();
+        if pos == gtk::INVALID_LIST_POSITION {
+            return None;
+        }
+        let files = drag.borrow().as_ref().map(|f| f(pos))?;
         if files.is_empty() {
             return None;
         }
+        // List: the icon and name, without the expander arrow.
+        let shown = cell
+            .downcast_ref::<gtk::TreeExpander>()
+            .and_then(gtk::TreeExpander::child)
+            .unwrap_or(cell);
+        picked.replace(Some(shown));
         Some(gtk::gdk::ContentProvider::for_value(
             &gtk::gdk::FileList::from_array(&files).to_value(),
         ))
     });
-    source.connect_drag_begin(|source, _| {
-        if let Some(widget) = source.widget() {
-            let icon = gtk::WidgetPaintable::new(Some(&widget));
-            source.set_icon(Some(&icon), 0, 0);
+    source.connect_drag_begin(move |source, _| {
+        if let Some(widget) = icon.take() {
+            let paintable = gtk::WidgetPaintable::new(Some(&widget));
+            source.set_icon(Some(&paintable), 0, 0);
         }
     });
-    widget.add_controller(source);
+    view.add_controller(source);
+}
+
+/// The Name cell (list) or icon cell (grid) of an item's row or tile, with
+/// its list item.
+fn name_cell(row: &gtk::Widget, cells: &NameCells) -> Option<(gtk::Widget, gtk::ListItem)> {
+    let cells = cells.borrow();
+    let mut child = row.first_child();
+    while let Some(c) = child {
+        // Grid: the tile's child. List: the child of one of the row's cells.
+        for w in [Some(c.clone()), c.first_child()].into_iter().flatten() {
+            if let Some(item) = cells.get(&w).and_then(glib::WeakRef::upgrade) {
+                return Some((w, item));
+            }
+        }
+        child = c.next_sibling();
+    }
+    None
 }
 
 /// Shows the thumbnail if there is one, else the file type icon.
@@ -944,24 +976,39 @@ fn size_cell(widget: &gtk::Widget, list_zoom: &Cell<u8>, grid_zoom: &Cell<u8>) {
 /// True if (x, y) in `stack` is in a view but not on an item, header or
 /// scrollbar.
 fn on_empty_space(stack: &gtk::Stack, x: f64, y: f64) -> bool {
-    let Some(mut w) = stack.pick(x, y, gtk::PickFlags::DEFAULT) else {
-        return false;
+    matches!(hit(stack.upcast_ref(), x, y), Hit::Empty)
+}
+
+/// What is at a point in the view stack or in one of its views.
+enum Hit {
+    /// An item: its row (list) or tile (grid).
+    Item(gtk::Widget),
+    /// A view, but not on an item, header or scrollbar.
+    Empty,
+    /// A header, a scrollbar, or outside.
+    Other,
+}
+
+/// What is at (x, y) in `root`: the view stack or a view.
+fn hit(root: &gtk::Widget, x: f64, y: f64) -> Hit {
+    let Some(mut w) = root.pick(x, y, gtk::PickFlags::DEFAULT) else {
+        return Hit::Other;
     };
     loop {
-        if w == *stack.upcast_ref::<gtk::Widget>() {
-            return true;
+        if w == *root {
+            return Hit::Empty;
         }
         let name = w.css_name();
         if matches!(name.as_str(), "header" | "scrollbar") {
-            return false;
+            return Hit::Other;
         }
         let Some(parent) = w.parent() else {
-            return false;
+            return Hit::Other;
         };
         let item = (name == "row" && parent.css_name() == "listview")
             || (name == "child" && parent.css_name() == "gridview");
         if item {
-            return false;
+            return Hit::Item(w);
         }
         w = parent;
     }
