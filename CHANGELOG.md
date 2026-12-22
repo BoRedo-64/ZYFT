@@ -10,9 +10,11 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ### Added
 
-- Cut files (Ctrl+X) are drawn faded, with small scissors next to the name
-  (or on the icon in the icon view), until they are pasted or something
-  else is copied. Files cut in another file manager show the same way.
+- Files on the clipboard are drawn faded, with a small sign next to the
+  name (or on the icon in the icon view): scissors when cut (Ctrl+X), two
+  sheets when copied (Ctrl+C), until they are pasted (copied files can
+  still be pasted again) or something else is copied. Files cut or copied
+  in another file manager show the same way.
 
 ### Fixed
 

@@ -4,8 +4,9 @@
 //! `x-special/gnome-copied-files` (which also carries "cut" vs "copy" and is
 //! understood by Nautilus, Thunar, Nemo...) and as plain text paths.
 //!
-//! Files cut to the clipboard (here, or in another file manager) are known
-//! by URI so the views can draw them faded until they are pasted.
+//! Files cut or copied to the clipboard (here, or in another file manager)
+//! are known by URI so the views can mark them: faded, with scissors or a
+//! copy sign.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -15,15 +16,24 @@ use gtk::{gdk, gio, glib};
 
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 
+/// How a file is on the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clip {
+    /// A paste copies it.
+    Copied,
+    /// A paste moves it.
+    Cut,
+}
+
 thread_local! {
     /// What we last put on the clipboard (uris, cut). Valid while the
     /// clipboard is still ours (`Clipboard::is_local`).
     static INTERNAL: RefCell<Option<(Vec<String>, bool)>> = const { RefCell::new(None) };
-    /// URIs of the files cut to the clipboard: a paste will move them.
-    static CUT: RefCell<HashSet<String>> = RefCell::default();
-    /// Told when `CUT` changes; dropped when they return false.
-    static CUT_LISTENERS: RefCell<Vec<Box<dyn Fn() -> bool>>> = RefCell::default();
-    /// The clipboard whose changes `CUT` follows.
+    /// URIs of the files on the clipboard, and whether they were cut.
+    static CLIPPED: RefCell<(HashSet<String>, bool)> = RefCell::default();
+    /// Told when `CLIPPED` changes; dropped when they return false.
+    static LISTENERS: RefCell<Vec<Box<dyn Fn() -> bool>>> = RefCell::default();
+    /// The clipboard whose changes `CLIPPED` follows.
     static WATCHED: RefCell<Option<gdk::Clipboard>> = const { RefCell::new(None) };
     /// Bumped on each clipboard change: an older read is dropped.
     static READS: Cell<u64> = const { Cell::new(0) };
@@ -51,13 +61,13 @@ pub fn set_files(clipboard: &gdk::Clipboard, files: &[gio::File], cut: bool) {
         tracing::warn!("cannot set clipboard: {err}");
         INTERNAL.with(|i| i.replace(None));
     }
-    sync_cut(clipboard);
+    sync_marks(clipboard);
 }
 
 pub fn set_text(clipboard: &gdk::Clipboard, text: &str) {
     INTERNAL.with(|i| i.replace(None));
     clipboard.set_text(text);
-    sync_cut(clipboard);
+    sync_marks(clipboard);
 }
 
 /// After a cut-and-paste the files have moved; drop the stale entry.
@@ -68,52 +78,73 @@ pub fn clear_after_cut(clipboard: &gdk::Clipboard) {
             tracing::debug!("cannot clear clipboard: {err}");
         }
     }
-    sync_cut(clipboard);
+    sync_marks(clipboard);
 }
 
-/// True if any file is cut to the clipboard.
-pub fn has_cut() -> bool {
-    CUT.with(|c| !c.borrow().is_empty())
+/// After copied files were pasted: they stay on the clipboard (they can be
+/// pasted again) but are no longer drawn as on it.
+pub fn unmark_pasted(files: &[gio::File]) {
+    let pasted: HashSet<String> = files.iter().map(|f| f.uri().to_string()).collect();
+    let left = CLIPPED.with(|c| {
+        let (uris, cut) = &*c.borrow();
+        if *cut || uris.is_disjoint(&pasted) {
+            return None;
+        }
+        Some((uris.difference(&pasted).cloned().collect(), false))
+    });
+    if let Some(left) = left {
+        set_marks(left);
+    }
 }
 
-/// True if the file at `uri` is cut to the clipboard.
-pub fn is_cut(uri: &str) -> bool {
-    CUT.with(|c| c.borrow().contains(uri))
+/// True if any file is on the clipboard.
+pub fn has_files() -> bool {
+    CLIPPED.with(|c| !c.borrow().0.is_empty())
 }
 
-/// Calls `listener` whenever the cut files change, for as long as it
-/// returns true.
-pub fn connect_cut_changed(clipboard: &gdk::Clipboard, listener: impl Fn() -> bool + 'static) {
+/// Whether the file at `uri` is on the clipboard, cut or copied.
+pub fn clip_of(uri: &str) -> Option<Clip> {
+    CLIPPED.with(|c| {
+        let (uris, cut) = &*c.borrow();
+        uris.contains(uri)
+            .then_some(if *cut { Clip::Cut } else { Clip::Copied })
+    })
+}
+
+/// Calls `listener` whenever the files on the clipboard change, for as
+/// long as it returns true.
+pub fn connect_files_changed(clipboard: &gdk::Clipboard, listener: impl Fn() -> bool + 'static) {
     let first = WATCHED.with(|w| {
         let mut w = w.borrow_mut();
         let first = w.is_none();
         if first {
-            clipboard.connect_changed(sync_cut);
+            clipboard.connect_changed(sync_marks);
             *w = Some(clipboard.clone());
         }
         first
     });
-    CUT_LISTENERS.with(|l| l.borrow_mut().push(Box::new(listener)));
+    LISTENERS.with(|l| l.borrow_mut().push(Box::new(listener)));
     if first {
-        sync_cut(clipboard);
+        sync_marks(clipboard);
     }
 }
 
-/// Works out the cut files after a clipboard change: ours from `INTERNAL`,
-/// another app's from its `x-special/gnome-copied-files` (read async).
-fn sync_cut(clipboard: &gdk::Clipboard) {
+/// Works out the files on the clipboard after a change: ours from
+/// `INTERNAL`, another app's from its `x-special/gnome-copied-files` (read
+/// async).
+fn sync_marks(clipboard: &gdk::Clipboard) {
     let read = READS.with(|r| r.get() + 1);
     READS.with(|r| r.set(read));
     if clipboard.is_local() {
-        let cut = INTERNAL.with(|i| match &*i.borrow() {
-            Some((uris, true)) => uris.iter().cloned().collect(),
-            _ => HashSet::new(),
+        let ours = INTERNAL.with(|i| match &*i.borrow() {
+            Some((uris, cut)) => (uris.iter().cloned().collect(), *cut),
+            None => Default::default(),
         });
-        set_cut(cut);
+        set_marks(ours);
         return;
     }
     if !clipboard.formats().contain_mime_type(GNOME_FILES) {
-        set_cut(HashSet::new());
+        set_marks(Default::default());
         return;
     }
     let clipboard = clipboard.clone();
@@ -124,29 +155,29 @@ fn sync_cut(clipboard: &gdk::Clipboard) {
         if READS.with(Cell::get) != read {
             return; // the clipboard changed again meanwhile
         }
-        set_cut(match parsed {
-            Some((uris, true)) => uris.into_iter().collect(),
-            _ => HashSet::new(),
+        set_marks(match parsed {
+            Some((uris, cut)) => (uris.into_iter().collect(), cut),
+            None => Default::default(),
         });
     });
 }
 
-fn set_cut(uris: HashSet<String>) {
-    let changed = CUT.with(|c| {
+fn set_marks(marks: (HashSet<String>, bool)) {
+    let changed = CLIPPED.with(|c| {
         let mut c = c.borrow_mut();
-        if *c == uris {
+        if *c == marks {
             return false;
         }
-        *c = uris;
+        *c = marks;
         true
     });
     if !changed {
         return;
     }
     // Listeners run without the list borrowed (one may add another).
-    let mut listeners = CUT_LISTENERS.with(|l| l.take());
+    let mut listeners = LISTENERS.with(|l| l.take());
     listeners.retain(|listener| listener());
-    CUT_LISTENERS.with(|l| {
+    LISTENERS.with(|l| {
         let mut l = l.borrow_mut();
         let added = std::mem::take(&mut *l);
         *l = listeners;

@@ -1023,6 +1023,9 @@ impl ZyftWindow {
         if from_clipboard && cut && errors.is_empty() && !report.cancelled {
             clipboard::clear_after_cut(&self.window.clipboard());
         }
+        if from_clipboard && !cut && !report.cancelled {
+            clipboard::unmark_pasted(&source_files);
+        }
         if report.cancelled {
             self.show_info("Cancelled");
         }

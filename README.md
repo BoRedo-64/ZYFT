@@ -350,7 +350,8 @@ GTK theme and full-color icons. The look adds about 5 ms to a cold start.
   Cancel for anything over 250 ms, and errors in a dialog or the status bar.
 - The clipboard holds `text/uri-list`, `x-special/gnome-copied-files`
   (keeps cut vs copy) and plain text, so copy/paste works with Nautilus,
-  Thunar and terminals. Cut files show faded, with scissors, until pasted.
+  Thunar and terminals. Files on the clipboard show faded, with scissors
+  when cut or two sheets when copied.
 - Recent has the files on the desktop's recently-used list plus the files
   added or changed in the last 30 days in your Downloads, Pictures and other
   user folders, so browser downloads and screenshots show up too.

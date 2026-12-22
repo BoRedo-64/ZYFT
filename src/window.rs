@@ -957,9 +957,10 @@ impl ZyftWindow {
         self.install_composition();
         self.install_stats();
 
-        // Cut files are drawn faded, with scissors, in every tab.
+        // Files on the clipboard are drawn faded, with scissors or a copy
+        // sign, in every tab.
         let weak = Rc::downgrade(self);
-        crate::clipboard::connect_cut_changed(&self.window.clipboard(), move || {
+        crate::clipboard::connect_files_changed(&self.window.clipboard(), move || {
             let Some(this) = weak.upgrade() else {
                 return false;
             };

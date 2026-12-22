@@ -10,6 +10,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 
 use super::model;
+use crate::clipboard::Clip;
 use crate::thumbs::Thumbs;
 
 /// List icons smaller than this show the type icon, not a thumbnail.
@@ -512,7 +513,7 @@ impl FileList {
         self.hub.announce(info);
     }
 
-    /// Redraws every visible row (e.g. the cut files changed).
+    /// Redraws every visible row (e.g. the files on the clipboard changed).
     pub fn refresh_all(&self) {
         self.hub.announce_all();
     }
@@ -750,7 +751,7 @@ fn name_factory(
                 .build();
             row.append(&icon);
             row.append(&label);
-            row.append(&cut_badge());
+            row.append(&clip_badge());
             let star = gtk::Image::from_icon_name("starred-symbolic");
             star.add_css_class("dim-label");
             star.set_visible(false);
@@ -782,16 +783,16 @@ fn name_factory(
                     .flatten();
                 set_icon(&icon, info, thumb);
             }
-            let cut = is_cut(info);
+            let clip = clip_state(info);
             let label = row.first_child().and_then(|i| i.next_sibling());
             if let Some(label) = label.as_ref().and_then(|l| l.downcast_ref::<gtk::Label>()) {
                 label.set_text(&info.display_name());
             }
             for widget in [row.first_child(), label.clone()].into_iter().flatten() {
-                widget.set_opacity(if cut { CUT_OPACITY } else { 1.0 });
+                widget.set_opacity(clip_opacity(clip));
             }
             if let Some(badge) = label.and_then(|l| l.next_sibling()) {
-                badge.set_visible(cut);
+                show_clip_badge(&badge, clip);
             }
             if let Some(star) = row.last_child().and_downcast::<gtk::Image>() {
                 let starred =
@@ -842,10 +843,11 @@ fn grid_factory(
                 .width_chars(1)
                 .max_width_chars(1)
                 .build();
-            // The icon, with scissors in its corner while cut.
+            // The icon, with scissors or a copy sign in its corner while
+            // on the clipboard.
             let icon_box = gtk::Overlay::new();
             icon_box.set_child(Some(&icon));
-            let badge = cut_badge();
+            let badge = clip_badge();
             badge.set_halign(gtk::Align::End);
             badge.set_valign(gtk::Align::End);
             icon_box.add_overlay(&badge);
@@ -861,24 +863,24 @@ fn grid_factory(
         },
         move |item, info| {
             let Some(cell) = item.child() else { return };
-            let cut = is_cut(info);
+            let clip = clip_state(info);
             if let Some(icon) = cell_icon(&cell) {
                 let px = GRID_ICON[usize::from(bind_zoom.get())];
                 set_icon(&icon, info, thumbs.get(info, px));
-                icon.set_opacity(if cut { CUT_OPACITY } else { 1.0 });
+                icon.set_opacity(clip_opacity(clip));
             }
             if let Some(badge) = cell
                 .first_child()
                 .and_downcast::<gtk::Overlay>()
                 .and_then(|o| o.last_child())
             {
-                badge.set_visible(cut);
+                show_clip_badge(&badge, clip);
             }
             if let Some(label) = cell.last_child().and_downcast::<gtk::Label>() {
                 let name = info.display_name();
                 label.set_text(&name);
                 label.set_tooltip_text(Some(&name));
-                label.set_opacity(if cut { CUT_OPACITY } else { 1.0 });
+                label.set_opacity(clip_opacity(clip));
             }
         },
     );
@@ -980,25 +982,52 @@ fn set_icon(icon: &gtk::Image, info: &gio::FileInfo, thumb: Option<gtk::gdk::Tex
     );
 }
 
-/// How opaque a cut item is drawn, until it is pasted.
-const CUT_OPACITY: f64 = 0.45;
-
-fn is_cut(info: &gio::FileInfo) -> bool {
-    crate::clipboard::has_cut()
-        && model::item_file(info).is_some_and(|f| crate::clipboard::is_cut(&f.uri()))
+/// Whether an item is on the clipboard, cut or copied.
+fn clip_state(info: &gio::FileInfo) -> Option<Clip> {
+    if !crate::clipboard::has_files() {
+        return None;
+    }
+    model::item_file(info).and_then(|f| crate::clipboard::clip_of(&f.uri()))
 }
 
-/// Small scissors next to a cut item's name (list) or on its icon (grid).
-fn cut_badge() -> gtk::Image {
-    ensure_cut_css();
-    let badge = gtk::Image::from_icon_name("edit-cut-symbolic");
-    badge.add_css_class("zyft-cut-badge");
-    badge.set_tooltip_text(Some("Cut: paste to move it"));
+/// Items on the clipboard are drawn faded.
+fn clip_opacity(clip: Option<Clip>) -> f64 {
+    if clip.is_some() {
+        0.45
+    } else {
+        1.0
+    }
+}
+
+/// The sign next to the name (list) or on the icon (grid) of an item on
+/// the clipboard, hidden until it is.
+fn clip_badge() -> gtk::Image {
+    ensure_clip_css();
+    let badge = gtk::Image::new();
+    badge.add_css_class("zyft-clip-badge");
     badge.set_visible(false);
     badge
 }
 
-fn ensure_cut_css() {
+/// Scissors for cut, two sheets for copied, nothing otherwise.
+fn show_clip_badge(badge: &gtk::Widget, clip: Option<Clip>) {
+    let Some(badge) = badge.downcast_ref::<gtk::Image>() else {
+        return;
+    };
+    let (icon, tip) = match clip {
+        Some(Clip::Cut) => ("edit-cut-symbolic", "Cut: paste to move it"),
+        Some(Clip::Copied) => ("edit-copy-symbolic", "Copied: paste to copy it"),
+        None => {
+            badge.set_visible(false);
+            return;
+        }
+    };
+    badge.set_icon_name(Some(icon));
+    badge.set_tooltip_text(Some(tip));
+    badge.set_visible(true);
+}
+
+fn ensure_clip_css() {
     thread_local! {
         static LOADED: Cell<bool> = const { Cell::new(false) };
     }
@@ -1010,7 +1039,7 @@ fn ensure_cut_css() {
     };
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
-        "gridview .zyft-cut-badge { \
+        "gridview .zyft-clip-badge { \
            background-color: alpha(@theme_bg_color, 0.9); color: @theme_fg_color; \
            border-radius: 999px; padding: 4px; margin: 2px; \
            box-shadow: 0 1px 3px alpha(black, 0.35); }",
@@ -1023,7 +1052,7 @@ fn ensure_cut_css() {
 }
 
 /// The icon of a name cell's content (list) or of an icon cell (grid,
-/// where it sits in an overlay with the cut badge).
+/// where it sits in an overlay with the clipboard badge).
 fn cell_icon(content: &gtk::Widget) -> Option<gtk::Image> {
     let first = content.first_child()?;
     match first.downcast_ref::<gtk::Overlay>() {
@@ -1267,7 +1296,7 @@ fn label_factory(
             if let Some(label) = item.child().and_downcast::<gtk::Label>() {
                 let now = glib::DateTime::now_local().ok();
                 label.set_text(&text(info, now.as_ref()));
-                label.set_opacity(if is_cut(info) { CUT_OPACITY } else { 1.0 });
+                label.set_opacity(clip_opacity(clip_state(info)));
             }
         },
     )
