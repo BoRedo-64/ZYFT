@@ -765,6 +765,7 @@ impl ZyftWindow {
                             this.add_and_select(vec![name.into_os_string()], false);
                         }
                     }
+                    this.schedule_recent_reload();
                 }
                 Err(err) => {
                     let msg = format!("Cannot rename “{}”: {}", title_for(&file), err.message());
@@ -1353,6 +1354,7 @@ impl ZyftWindow {
                     .collect();
                 this.model.remove_results(&gone);
             }
+            this.schedule_recent_reload();
             if count > 0 {
                 crate::undo::record(crate::undo::Op::Trashed(report.trashed));
                 this.update_item_actions();

@@ -100,9 +100,17 @@ impl FileList {
         let thumbs = {
             let signal = hub.signal.downgrade();
             let changed = Rc::downgrade(&hub.changed);
+            let all = Rc::downgrade(&hub.all);
             Thumbs::new(move |info| {
-                if let (Some(signal), Some(changed)) = (signal.upgrade(), changed.upgrade()) {
-                    RowRefreshHub { signal, changed }.announce(info);
+                if let (Some(signal), Some(changed), Some(all)) =
+                    (signal.upgrade(), changed.upgrade(), all.upgrade())
+                {
+                    RowRefreshHub {
+                        signal,
+                        changed,
+                        all,
+                    }
+                    .announce(info);
                 }
             })
         };
@@ -504,6 +512,11 @@ impl FileList {
         self.hub.announce(info);
     }
 
+    /// Redraws every visible row (e.g. the cut files changed).
+    pub fn refresh_all(&self) {
+        self.hub.announce_all();
+    }
+
     /// If the list is sorted by a column other than Name (whose order an
     /// in-place size or date change can break), re-sorts it.
     pub fn resort_if_needed(&self) {
@@ -593,6 +606,8 @@ fn file_info(item: &gtk::ListItem) -> Option<gio::FileInfo> {
 struct RowRefreshHub {
     signal: gio::SimpleAction,
     changed: Rc<RefCell<Option<gio::FileInfo>>>,
+    /// Set while every row redraws (`announce_all`).
+    all: Rc<Cell<bool>>,
 }
 
 impl RowRefreshHub {
@@ -600,6 +615,7 @@ impl RowRefreshHub {
         Self {
             signal: gio::SimpleAction::new("row-refresh", None),
             changed: Rc::default(),
+            all: Rc::default(),
         }
     }
 
@@ -607,6 +623,12 @@ impl RowRefreshHub {
         self.changed.replace(Some(info.clone()));
         self.signal.activate(None);
         self.changed.replace(None);
+    }
+
+    fn announce_all(&self) {
+        self.all.set(true);
+        self.signal.activate(None);
+        self.all.set(false);
     }
 }
 
@@ -631,7 +653,7 @@ fn live_factory(
             };
             setup(item);
             let weak_item = item.downgrade();
-            let changed = hub.changed.clone();
+            let (changed, all) = (hub.changed.clone(), hub.all.clone());
             let bind = bind.clone();
             let id = hub.signal.connect_activate(move |_, _| {
                 let Some(item) = weak_item.upgrade() else {
@@ -640,7 +662,7 @@ fn live_factory(
                 let Some(info) = file_info(&item) else {
                     return;
                 };
-                if changed.borrow().as_ref() == Some(&info) {
+                if all.get() || changed.borrow().as_ref() == Some(&info) {
                     bind(&item, &info);
                 }
             });
@@ -728,6 +750,7 @@ fn name_factory(
                 .build();
             row.append(&icon);
             row.append(&label);
+            row.append(&cut_badge());
             let star = gtk::Image::from_icon_name("starred-symbolic");
             star.add_css_class("dim-label");
             star.set_visible(false);
@@ -759,9 +782,16 @@ fn name_factory(
                     .flatten();
                 set_icon(&icon, info, thumb);
             }
+            let cut = is_cut(info);
             let label = row.first_child().and_then(|i| i.next_sibling());
-            if let Some(label) = label.and_downcast::<gtk::Label>() {
+            if let Some(label) = label.as_ref().and_then(|l| l.downcast_ref::<gtk::Label>()) {
                 label.set_text(&info.display_name());
+            }
+            for widget in [row.first_child(), label.clone()].into_iter().flatten() {
+                widget.set_opacity(if cut { CUT_OPACITY } else { 1.0 });
+            }
+            if let Some(badge) = label.and_then(|l| l.next_sibling()) {
+                badge.set_visible(cut);
             }
             if let Some(star) = row.last_child().and_downcast::<gtk::Image>() {
                 let starred =
@@ -812,7 +842,14 @@ fn grid_factory(
                 .width_chars(1)
                 .max_width_chars(1)
                 .build();
-            cell.append(&icon);
+            // The icon, with scissors in its corner while cut.
+            let icon_box = gtk::Overlay::new();
+            icon_box.set_child(Some(&icon));
+            let badge = cut_badge();
+            badge.set_halign(gtk::Align::End);
+            badge.set_valign(gtk::Align::End);
+            icon_box.add_overlay(&badge);
+            cell.append(&icon_box);
             cell.append(&label);
             let level = usize::from(zoom.get());
             icon.set_pixel_size(GRID_ICON[level]);
@@ -824,14 +861,24 @@ fn grid_factory(
         },
         move |item, info| {
             let Some(cell) = item.child() else { return };
-            if let Some(icon) = cell.first_child().and_downcast::<gtk::Image>() {
+            let cut = is_cut(info);
+            if let Some(icon) = cell_icon(&cell) {
                 let px = GRID_ICON[usize::from(bind_zoom.get())];
                 set_icon(&icon, info, thumbs.get(info, px));
+                icon.set_opacity(if cut { CUT_OPACITY } else { 1.0 });
+            }
+            if let Some(badge) = cell
+                .first_child()
+                .and_downcast::<gtk::Overlay>()
+                .and_then(|o| o.last_child())
+            {
+                badge.set_visible(cut);
             }
             if let Some(label) = cell.last_child().and_downcast::<gtk::Label>() {
                 let name = info.display_name();
                 label.set_text(&name);
                 label.set_tooltip_text(Some(&name));
+                label.set_opacity(if cut { CUT_OPACITY } else { 1.0 });
             }
         },
     );
@@ -933,6 +980,58 @@ fn set_icon(icon: &gtk::Image, info: &gio::FileInfo, thumb: Option<gtk::gdk::Tex
     );
 }
 
+/// How opaque a cut item is drawn, until it is pasted.
+const CUT_OPACITY: f64 = 0.45;
+
+fn is_cut(info: &gio::FileInfo) -> bool {
+    crate::clipboard::has_cut()
+        && model::item_file(info).is_some_and(|f| crate::clipboard::is_cut(&f.uri()))
+}
+
+/// Small scissors next to a cut item's name (list) or on its icon (grid).
+fn cut_badge() -> gtk::Image {
+    ensure_cut_css();
+    let badge = gtk::Image::from_icon_name("edit-cut-symbolic");
+    badge.add_css_class("zyft-cut-badge");
+    badge.set_tooltip_text(Some("Cut: paste to move it"));
+    badge.set_visible(false);
+    badge
+}
+
+fn ensure_cut_css() {
+    thread_local! {
+        static LOADED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LOADED.with(|l| l.replace(true)) {
+        return;
+    }
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(
+        "gridview .zyft-cut-badge { \
+           background-color: alpha(@theme_bg_color, 0.9); color: @theme_fg_color; \
+           border-radius: 999px; padding: 4px; margin: 2px; \
+           box-shadow: 0 1px 3px alpha(black, 0.35); }",
+    );
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+/// The icon of a name cell's content (list) or of an icon cell (grid,
+/// where it sits in an overlay with the cut badge).
+fn cell_icon(content: &gtk::Widget) -> Option<gtk::Image> {
+    let first = content.first_child()?;
+    match first.downcast_ref::<gtk::Overlay>() {
+        Some(overlay) => overlay.child().and_downcast::<gtk::Image>(),
+        None => first.downcast::<gtk::Image>().ok(),
+    }
+}
+
 /// Resizes an existing name cell (list) or icon cell (grid) to the zoom level.
 fn size_cell(widget: &gtk::Widget, list_zoom: &Cell<u8>, grid_zoom: &Cell<u8>) {
     // List cells are an expander around the icon + name box.
@@ -940,7 +1039,7 @@ fn size_cell(widget: &gtk::Widget, list_zoom: &Cell<u8>, grid_zoom: &Cell<u8>) {
         .downcast_ref::<gtk::TreeExpander>()
         .and_then(|e| e.child())
         .unwrap_or_else(|| widget.clone());
-    let Some(icon) = content.first_child().and_downcast::<gtk::Image>() else {
+    let Some(icon) = cell_icon(&content) else {
         return;
     };
     if widget.has_css_class(GRID_CELL) {
@@ -1168,6 +1267,7 @@ fn label_factory(
             if let Some(label) = item.child().and_downcast::<gtk::Label>() {
                 let now = glib::DateTime::now_local().ok();
                 label.set_text(&text(info, now.as_ref()));
+                label.set_opacity(if is_cut(info) { CUT_OPACITY } else { 1.0 });
             }
         },
     )

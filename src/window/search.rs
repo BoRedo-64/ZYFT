@@ -230,6 +230,10 @@ impl ZyftWindow {
         self.list.set_location_column(true);
         self.list.user_moved_flag().set(false);
         let root = self.location.borrow().clone();
+        if super::recent::is_recent_root(&root) {
+            self.search_recent(&terms, filters);
+            return;
+        }
         let (cancel, rx) = search::start(root, terms, filters, self.model.show_hidden());
         self.search.running.replace(Some(cancel));
         self.show_info("Searching…");

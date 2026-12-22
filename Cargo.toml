@@ -13,6 +13,9 @@ exclude = ["docs/", "scripts/", ".github/"]
 
 [dependencies]
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
+# The glib gtk already uses: v2_76 (GTK 4.14 needs that GLib anyway) for
+# BookmarkFile, to read the recently-used list.
+glib = { version = "0.22", features = ["v2_76"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

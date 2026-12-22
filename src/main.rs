@@ -11,6 +11,7 @@ mod history;
 mod open_with;
 mod places;
 mod properties;
+mod recent;
 mod search;
 mod sidebar;
 mod stats;
@@ -140,8 +141,8 @@ fn main() -> glib::ExitCode {
         app.set_accels_for_action("win.refresh", &["F5", "<Control>r"]);
         app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
 
-        // File operations. Text entries handle these keys first, so Ctrl+C
-        // in the path or rename entry still copies text.
+        // File operations. In a text field (search, path, rename) its own
+        // editing keys win: see `text_fields_first` in window/tabs.rs.
         app.set_accels_for_action("win.copy", &["<Control>c"]);
         app.set_accels_for_action("win.cut", &["<Control>x"]);
         app.set_accels_for_action("win.paste", &["<Control>v"]);

@@ -116,10 +116,11 @@ impl ZyftWindow {
     fn update_empty_state(&self) {
         let location = self.location.borrow().clone();
         let starred = location.uri() == crate::sidebar::STARRED_URI;
+        let recent = super::recent::is_recent_root(&location);
         let searching = self.model.is_searching() && !starred;
         let busy = if searching {
             self.search_running()
-        } else if starred {
+        } else if starred || recent {
             self.empty.pending.get()
         } else {
             let loader = &self.model.loader;
@@ -148,7 +149,7 @@ impl ZyftWindow {
             e.show(
                 "document-open-recent-symbolic",
                 "No Recent Files",
-                "Files you open show up here.",
+                "Files you open, save or download show up here.",
             );
         } else if location.path().is_some() {
             e.show(

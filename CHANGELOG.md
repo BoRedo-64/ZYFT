@@ -8,6 +8,27 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Added
+
+- Cut files (Ctrl+X) are drawn faded, with small scissors next to the name
+  (or on the icon in the icon view), until they are pasted or something
+  else is copied. Files cut in another file manager show the same way.
+
+### Fixed
+
+- Recent shows new files: besides the files apps put on the desktop's
+  recently-used list, it now has the files added or changed in the last 30
+  days in Downloads, Desktop, Documents, Pictures, Videos, Music (and one
+  level of subfolders) and on top of your home folder, so downloads,
+  screenshots and screen recordings show up. Newest first, with a Location
+  column; it updates while shown, and searching in it searches its files.
+  It no longer needs gvfs.
+- Text fields (search bar, path bar, rename) get their editing keys: Ctrl+V
+  pastes text into the search bar instead of pasting files into the folder,
+  and Ctrl+C, Ctrl+X, Ctrl+A, Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y edit the text.
+  Delete in the search or path bar no longer moves the selected files to
+  the Trash.
+
 ## [0.3.1] - 2026-12-11
 
 ### Fixed

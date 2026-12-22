@@ -381,13 +381,78 @@ pub fn item_file(info: &gio::FileInfo) -> Option<gio::File> {
     Some(file)
 }
 
-/// Stops listing and shows nothing (for views that are not folders).
 impl FileModel {
+    /// Stops listing and shows nothing (for views that are not folders).
     pub fn clear(&self) {
         self.mirroring.set(false);
         self.loader.set_file(None::<&gio::File>);
         self.store.remove_all();
         self.index.borrow_mut().clear();
+    }
+
+    /// Shows `infos` as the items of a view that is not a folder (Recent).
+    /// Its items can share a name, so they are told apart by their file.
+    pub fn set_view_items(&self, infos: &[gio::FileInfo]) {
+        self.clear();
+        self.store.splice(0, 0, infos);
+    }
+
+    /// The items of a view set with `set_view_items`.
+    pub fn view_items(&self) -> Vec<gio::FileInfo> {
+        (0..self.store.n_items())
+            .filter_map(|i| self.store.item(i).and_downcast::<gio::FileInfo>())
+            .collect()
+    }
+
+    /// Brings a view's items up to date with `fresh`: drops the ones gone,
+    /// adds the new ones and updates the changed ones in place (same
+    /// object, so selection and position are kept). Returns the items
+    /// updated in place, to redraw.
+    pub fn sync_view_items(&self, fresh: Vec<gio::FileInfo>) -> Vec<gio::FileInfo> {
+        let uri = |i: &gio::FileInfo| item_file(i).map(|f| f.uri().to_string());
+        let stamp = |i: &gio::FileInfo| {
+            (
+                i.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED),
+                i.attribute_uint64(RECENCY_ATTR),
+                i.size(),
+            )
+        };
+        let mut fresh_by_uri: HashMap<String, gio::FileInfo> = HashMap::new();
+        let mut order = Vec::new();
+        for info in fresh {
+            if let Some(u) = uri(&info) {
+                if fresh_by_uri.insert(u.clone(), info).is_none() {
+                    order.push(u);
+                }
+            }
+        }
+        let mut updated = Vec::new();
+        let mut i = self.store.n_items();
+        while i > 0 {
+            i -= 1;
+            let Some(existing) = self.store.item(i).and_downcast::<gio::FileInfo>() else {
+                continue;
+            };
+            match uri(&existing).and_then(|u| fresh_by_uri.remove(&u)) {
+                Some(new) => {
+                    if stamp(&new) != stamp(&existing) {
+                        let file = existing.attribute_object("standard::file");
+                        new.copy_into(&existing);
+                        if let Some(file) = file {
+                            existing.set_attribute_object("standard::file", &file);
+                        }
+                        updated.push(existing);
+                    }
+                }
+                None => self.store.remove(i),
+            }
+        }
+        let added: Vec<gio::FileInfo> = order
+            .into_iter()
+            .filter_map(|u| fresh_by_uri.remove(&u))
+            .collect();
+        self.store.splice(self.store.n_items(), 0, &added);
+        updated
     }
 }
 
@@ -428,11 +493,22 @@ pub fn size_sorter() -> gtk::CustomSorter {
     })
 }
 
+/// When a Recent item was last used, added or changed (Unix seconds).
+pub const RECENCY_ATTR: &str = "zyft::recency";
+
+/// By modification time; Recent items by when they were last used, added
+/// or changed, which is what "newest first" means there.
 pub fn modified_sorter() -> gtk::CustomSorter {
     gtk::CustomSorter::new(|a, b| match (info(a), info(b)) {
         (Some(a), Some(b)) => {
-            let mtime = |i: &gio::FileInfo| i.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED);
-            mtime(a).cmp(&mtime(b)).then_with(|| by_name(a, b)).into()
+            let time = |i: &gio::FileInfo| {
+                if i.has_attribute(RECENCY_ATTR) {
+                    i.attribute_uint64(RECENCY_ATTR)
+                } else {
+                    i.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED)
+                }
+            };
+            time(a).cmp(&time(b)).then_with(|| by_name(a, b)).into()
         }
         _ => gtk::Ordering::Equal,
     })

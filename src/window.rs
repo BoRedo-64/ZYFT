@@ -28,6 +28,7 @@ mod fileops;
 mod menus;
 mod network;
 mod preview;
+mod recent;
 mod search;
 mod select;
 mod stats;
@@ -147,6 +148,8 @@ pub struct ZyftWindow {
     show_hidden_handler: RefCell<Option<glib::SignalHandlerId>>,
     /// File operations state (progress, undo, type to find, menus).
     ops: fileops::OpsState,
+    /// The Recent view's watches and sort.
+    recent: recent::RecentState,
     search: search::SearchState,
     /// The Disk Stats panel on the right.
     stats: stats::StatsPanel,
@@ -501,6 +504,7 @@ impl ZyftWindow {
             settle_scheduled: Cell::new(false),
             show_hidden_handler: RefCell::new(None),
             ops,
+            recent: recent::RecentState::default(),
             search,
             stats,
         }
@@ -596,6 +600,11 @@ impl ZyftWindow {
         // for it.
         self.list_fade.fade_in(&self.list.widget, 0.35, 140);
         self.refresh_stats();
+        if recent::is_recent_root(&location) {
+            self.load_recent();
+            return;
+        }
+        self.leave_recent();
         if location.uri() == crate::sidebar::STARRED_URI {
             self.load_starred();
             return;
@@ -947,6 +956,16 @@ impl ZyftWindow {
         self.install_extra_actions();
         self.install_composition();
         self.install_stats();
+
+        // Cut files are drawn faded, with scissors, in every tab.
+        let weak = Rc::downgrade(self);
+        crate::clipboard::connect_cut_changed(&self.window.clipboard(), move || {
+            let Some(this) = weak.upgrade() else {
+                return false;
+            };
+            this.list.refresh_all();
+            true
+        });
 
         // Closing a right-click menu must leave focus in the view.
         for menu in [
@@ -1753,7 +1772,8 @@ impl ZyftWindow {
             ParsedLocation::Uri(u) => gio::File::for_uri(&u),
             ParsedLocation::Relative(p) => self.location.borrow().resolve_relative_path(p),
         };
-        if file.uri() == crate::sidebar::STARRED_URI {
+        // Views of our own: nothing to ask gvfs.
+        if file.uri() == crate::sidebar::STARRED_URI || recent::is_recent_root(&file) {
             self.navigate_to(file);
             return;
         }

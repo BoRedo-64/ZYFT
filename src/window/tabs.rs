@@ -15,9 +15,60 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
-use gtk::{gio, glib, pango};
+use gtk::{gdk, gio, glib, pango};
 
 use super::{on_first_frame, StartKind, ZyftWindow};
+
+/// GTK runs the app's keyboard shortcuts before the focused widget sees a
+/// key, so in the search bar, path bar or rename box Ctrl+V pasted files
+/// (not text) and Delete trashed the selected files. While a text field has
+/// the focus, its editing keys are its own. The window runs its key
+/// handlers in the order they were added, and the app's shortcuts are added
+/// when the window gets its application: this must come before that.
+fn text_fields_first(window: &gtk::ApplicationWindow) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = window.downgrade();
+    keys.connect_key_pressed(move |keys, key, _, state| {
+        let focus = weak.upgrade().and_then(|w| GtkWindowExt::focus(&w));
+        let Some(focus) = focus else {
+            return glib::Propagation::Proceed;
+        };
+        let in_text = focus.is::<gtk::Editable>() || focus.is::<gtk::TextView>();
+        if in_text && is_editing_key(key, state) {
+            // Even when the field does nothing with it (Ctrl+Z with nothing
+            // to undo), it must not reach the files.
+            keys.forward(&focus);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(keys);
+}
+
+/// Keys a text field uses that are also file shortcuts: copy, cut, paste,
+/// select all, undo, redo, delete.
+fn is_editing_key(key: gdk::Key, state: gdk::ModifierType) -> bool {
+    if state.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
+        return false;
+    }
+    if matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
+        return true;
+    }
+    if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+        return false;
+    }
+    let key = key.to_lower();
+    // Ctrl+Shift+Z is redo; other Ctrl+Shift keys (Copy Path...) stay
+    // file shortcuts.
+    if state.contains(gdk::ModifierType::SHIFT_MASK) {
+        return key == gdk::Key::z;
+    }
+    matches!(
+        key,
+        gdk::Key::c | gdk::Key::x | gdk::Key::v | gdk::Key::a | gdk::Key::z | gdk::Key::y
+    )
+}
 
 /// The second pane of a split tab, and the `Paned` holding both panes.
 pub struct Split {
@@ -45,12 +96,14 @@ impl Shell {
         kind: StartKind,
     ) -> Rc<ZyftWindow> {
         let window = gtk::ApplicationWindow::builder()
-            .application(app)
             .title("ZYFT")
             .default_width(1000)
             .default_height(650)
             .css_classes(["zyft"])
             .build();
+        // Before the application: see `text_fields_first`.
+        text_fields_first(&window);
+        window.set_application(Some(app));
         let header = gtk::HeaderBar::new();
         window.set_titlebar(Some(&header));
         let notebook = gtk::Notebook::builder()
@@ -441,5 +494,24 @@ fn release_memory() {
         unsafe {
             malloc_trim(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_editing_key;
+    use gtk::gdk::{Key, ModifierType as M};
+
+    #[test]
+    fn editing_keys() {
+        assert!(is_editing_key(Key::v, M::CONTROL_MASK));
+        assert!(is_editing_key(Key::V, M::CONTROL_MASK | M::LOCK_MASK));
+        assert!(is_editing_key(Key::Delete, M::empty()));
+        assert!(is_editing_key(Key::Delete, M::SHIFT_MASK));
+        assert!(is_editing_key(Key::Z, M::CONTROL_MASK | M::SHIFT_MASK));
+        assert!(!is_editing_key(Key::C, M::CONTROL_MASK | M::SHIFT_MASK));
+        assert!(!is_editing_key(Key::v, M::empty()));
+        assert!(!is_editing_key(Key::f, M::CONTROL_MASK));
+        assert!(!is_editing_key(Key::v, M::CONTROL_MASK | M::ALT_MASK));
     }
 }
