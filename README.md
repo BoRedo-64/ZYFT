@@ -17,7 +17,7 @@
 
 ## Highlights
 
-- **Fast and light**: opens about 2× faster than Nautilus and uses about 20%
+- **Fast and light**: opens about 1.4× faster than Nautilus and uses about 20%
   less RAM (see [Performance](#performance)); folders load in the
   background, so a folder of 50,000 files never freezes the UI.
 - **Follows your Omarchy theme live**: glass window, its own icons colored by
@@ -51,13 +51,13 @@
 
 ### From a release (no Rust needed)
 
-The latest release is **v0.5.0** ([all releases](https://github.com/BoRedo-64/ZYFT/releases)):
+The latest release is **v0.5.2** ([all releases](https://github.com/BoRedo-64/ZYFT/releases)):
 
 ```sh
 sudo pacman -S --needed gtk4
-curl -LO https://github.com/BoRedo-64/ZYFT/releases/download/v0.5.0/zyft-0.5.0-x86_64-linux.tar.gz
-tar xzf zyft-0.5.0-x86_64-linux.tar.gz
-cd zyft-0.5.0-x86_64-linux
+curl -LO https://github.com/BoRedo-64/ZYFT/releases/download/v0.5.2/zyft-0.5.2-x86_64-linux.tar.gz
+tar xzf zyft-0.5.2-x86_64-linux.tar.gz
+cd zyft-0.5.2-x86_64-linux
 make install BINARY=./zyft   # into ~/.local (PREFIX=/usr/local for all users)
 ```
 
@@ -399,8 +399,8 @@ your CPU, GPU, screen and folder.
 
 | | ZYFT compared with Nautilus |
 |---|---|
-| Window appears, new process | about **2× faster** |
-| Window appears, with the daemon / service running | about **2× faster** |
+| Window appears, new process | about **1.4× faster** |
+| Window appears, with the daemon / service running | about **1.4× faster** |
 | CPU used to open a folder of photos | about **55% less** |
 | RAM, waiting in the background (`--daemon`) | about **40% less** |
 | RAM, with a window open | about **20% less** |
@@ -408,9 +408,9 @@ your CPU, GPU, screen and folder.
 
 How it is measured, so you can check it on your own machine:
 
-- **Window appears**: `scripts/bench_startup.sh` (needs Hyprland) launches
-  each app 10 times and times from starting it to Hyprland's
-  `openwindow` event (median).
+- **Window appears**: each app is launched 15 times in a headless sway
+  session, timed from starting it to its window opening (median).
+  `scripts/bench_startup.sh` runs the same kind of test on Hyprland.
 - **CPU and RAM**: `scripts/bench_vs_nautilus.sh` runs each app in its own
   headless sway session with a fresh home, opening the same folder of 150
   photos, 150 text files and 20 folders (median of 3 runs).
