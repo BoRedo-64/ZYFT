@@ -73,6 +73,9 @@ blob() { head -c "$2" /dev/urandom >"$1"; }
     magick -size 1200x800 gradient:'#ee9ca7'-'#ffdde1' -swirl 200 cherry-blossom.jpg
     magick -size 1000x1000 plasma:'#434343'-'#000000' -blur 0x4 street-night.jpg
     cp mountain-lake.jpg aurora.png ../Downloads/
+    # Something in the folders, for their icons to show.
+    cp aurora.png cherry-blossom.jpg street-night.jpg ../Downloads/photos-export/
+    echo '# Week 1' >../Downloads/course-materials/week-1.md
 )
 # Spread the dates so the Modified column looks lived in.
 i=0
