@@ -8,6 +8,13 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-23
+
+### Changed
+
+- Expanded sidebar: the space left of the icons is the same as the one
+  between an icon and its name.
+
 ## [0.5.1] - 2026-12-23
 
 ### Changed
@@ -248,7 +255,8 @@ First public release.
   folder composition bar.
 - Resident daemon (`zyft --daemon`) for instant windows; `--version`.
 
-[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/BoRedo-64/ZYFT/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/BoRedo-64/ZYFT/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.3.1...v0.4.0
