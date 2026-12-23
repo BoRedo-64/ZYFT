@@ -231,6 +231,10 @@ fn save_bookmarks(text: String, on_error: impl Fn(String) + 'static) {
     });
 }
 
+pub fn any_starred() -> bool {
+    STATE.with(|s| !s.borrow().starred_set.is_empty())
+}
+
 pub fn is_starred(uri: &str) -> bool {
     STATE.with(|s| s.borrow().starred_set.contains(uri))
 }

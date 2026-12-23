@@ -51,6 +51,8 @@ const GRID_WIDTH: [i32; 5] = [100, 118, 142, 176, 232];
 pub const MAX_ZOOM: u8 = 4;
 pub const DEFAULT_LIST_ZOOM: u8 = 0;
 pub const DEFAULT_GRID_ZOOM: u8 = 1;
+/// Until the grid knows its width.
+const START_COLUMNS: u32 = 12;
 const GRID_CELL: &str = "zyft-grid-cell";
 
 #[derive(Clone)]
@@ -98,22 +100,12 @@ impl FileList {
         let hub = RowRefreshHub::new();
         let name_cells: NameCells = Rc::default();
         let tree: Tree = Rc::default();
-        // Weak: the rows' handlers on the hub hold the thumbnails (through
-        // their bind), so a strong hub here would keep both alive forever.
+        // Weak: the hub's cells hold the thumbnails (through their bind), so a strong hub here would keep both alive forever.
         let announce = {
-            let signal = hub.signal.downgrade();
-            let changed = Rc::downgrade(&hub.changed);
-            let all = Rc::downgrade(&hub.all);
+            let shown = Rc::downgrade(&hub.shown);
             move |info: &gio::FileInfo| {
-                if let (Some(signal), Some(changed), Some(all)) =
-                    (signal.upgrade(), changed.upgrade(), all.upgrade())
-                {
-                    RowRefreshHub {
-                        signal,
-                        changed,
-                        all,
-                    }
-                    .announce(info);
+                if let Some(shown) = shown.upgrade() {
+                    RowRefreshHub { shown }.announce(info);
                 }
             }
         };
@@ -200,7 +192,7 @@ impl FileList {
 
         let grid_view = gtk::GridView::builder()
             .factory(&grid_factory(&hub, &name_cells, &grid_zoom, &looks))
-            .max_columns(64)
+            .max_columns(START_COLUMNS)
             .enable_rubberband(true)
             .build();
         // Drag a box to select several items (from empty space only, see
@@ -215,6 +207,19 @@ impl FileList {
             .vexpand(true)
             .child(&grid_view)
             .build();
+        let grid_zoom_now = grid_zoom.clone();
+        let grid_weak = grid_view.downgrade();
+        grid_scroll
+            .hadjustment()
+            .connect_page_size_notify(move |adj| {
+                // Not from inside the size change itself.
+                let (width, zoom, grid) = (adj.page_size(), grid_zoom_now.get(), grid_weak.clone());
+                glib::idle_add_local_once(move || {
+                    if let Some(grid) = grid.upgrade() {
+                        fit_columns(&grid, width, zoom);
+                    }
+                });
+            });
 
         let widget = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::None)
@@ -429,7 +434,11 @@ impl FileList {
                 self.list_zoom.set(level);
                 self.apply_list_font();
             }
-            ViewMode::Grid => self.grid_zoom.set(level),
+            ViewMode::Grid => {
+                self.grid_zoom.set(level);
+                let width = self.grid_scroll.hadjustment().page_size();
+                fit_columns(&self.grid_view, width, level);
+            }
         }
         let items: Vec<gtk::ListItem> = self
             .name_cells
@@ -594,6 +603,22 @@ impl FileList {
     }
 }
 
+/// Lets the grid use as many columns as fit in `width`, and not more: GTK
+/// keeps 30 rows of `max_columns` tiles alive, however few are on screen,
+/// so a generous maximum means thousands of tiles made and filled for
+/// nothing.
+fn fit_columns(grid: &gtk::GridView, width: f64, zoom: u8) {
+    if width < 1.0 {
+        return;
+    }
+    // A tile is at least this wide, so more can never fit.
+    let tile = GRID_WIDTH[usize::from(zoom.min(MAX_ZOOM))];
+    let columns = (width as i32 / tile + 1).max(1) as u32;
+    if grid.max_columns() != columns {
+        grid.set_max_columns(columns);
+    }
+}
+
 fn size_text(info: &gio::FileInfo) -> String {
     if model::is_dir(info) {
         String::new()
@@ -606,36 +631,54 @@ fn file_info(item: &gtk::ListItem) -> Option<gio::FileInfo> {
     item.item().and_downcast::<gio::FileInfo>()
 }
 
+/// Draws an item into a cell.
+type Bind = Rc<dyn Fn(&gtk::ListItem, &gio::FileInfo)>;
+/// The cells showing each item (one per column).
+type Shown = HashMap<gio::FileInfo, Vec<(gtk::ListItem, Bind)>>;
+
 /// Lets rows redraw when their item's attributes change in place.
-/// `FileInfo` has no change signal, so each row widget subscribes to this
-/// hub at setup and redraws if the announced item is the one it shows.
-#[derive(Clone)]
+/// `FileInfo` has no change signal, so this knows which cells show which
+/// item, and a change redraws those cells only.
+#[derive(Clone, Default)]
 struct RowRefreshHub {
-    signal: gio::SimpleAction,
-    changed: Rc<RefCell<Option<gio::FileInfo>>>,
-    /// Set while every row redraws (`announce_all`).
-    all: Rc<Cell<bool>>,
+    shown: Rc<RefCell<Shown>>,
 }
 
 impl RowRefreshHub {
     fn new() -> Self {
-        Self {
-            signal: gio::SimpleAction::new("row-refresh", None),
-            changed: Rc::default(),
-            all: Rc::default(),
+        Self::default()
+    }
+
+    fn add(&self, info: gio::FileInfo, cell: gtk::ListItem, bind: Bind) {
+        self.shown
+            .borrow_mut()
+            .entry(info)
+            .or_default()
+            .push((cell, bind));
+    }
+
+    fn remove(&self, info: &gio::FileInfo, cell: &gtk::ListItem) {
+        let mut shown = self.shown.borrow_mut();
+        if let Some(cells) = shown.get_mut(info) {
+            cells.retain(|(c, _)| c != cell);
+            if cells.is_empty() {
+                shown.remove(info);
+            }
         }
     }
 
     fn announce(&self, info: &gio::FileInfo) {
-        self.changed.replace(Some(info.clone()));
-        self.signal.activate(None);
-        self.changed.replace(None);
+        let cells = self.shown.borrow().get(info).cloned();
+        for (cell, bind) in cells.into_iter().flatten() {
+            bind(&cell, info);
+        }
     }
 
     fn announce_all(&self) {
-        self.all.set(true);
-        self.signal.activate(None);
-        self.all.set(false);
+        let infos: Vec<gio::FileInfo> = self.shown.borrow().keys().cloned().collect();
+        for info in infos {
+            self.announce(&info);
+        }
     }
 }
 
@@ -647,52 +690,46 @@ fn live_factory(
     bind: impl Fn(&gtk::ListItem, &gio::FileInfo) + 'static,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
-    let bind = Rc::new(bind);
-    let handlers: Rc<RefCell<HashMap<gtk::ListItem, glib::SignalHandlerId>>> = Rc::default();
+    let bind: Bind = Rc::new(bind);
+    // What each cell of this factory shows.
+    let bound: Rc<RefCell<HashMap<gtk::ListItem, gio::FileInfo>>> = Rc::default();
 
-    {
-        let hub = hub.clone();
-        let bind = bind.clone();
-        let handlers = handlers.clone();
-        factory.connect_setup(move |_, obj| {
-            let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
-                return;
-            };
+    factory.connect_setup(move |_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk::ListItem>() {
             setup(item);
-            let weak_item = item.downgrade();
-            let (changed, all) = (hub.changed.clone(), hub.all.clone());
-            let bind = bind.clone();
-            let id = hub.signal.connect_activate(move |_, _| {
-                let Some(item) = weak_item.upgrade() else {
-                    return;
-                };
-                let Some(info) = file_info(&item) else {
-                    return;
-                };
-                if all.get() || changed.borrow().as_ref() == Some(&info) {
-                    bind(&item, &info);
-                }
-            });
-            handlers.borrow_mut().insert(item.clone(), id);
-        });
-    }
+        }
+    });
 
+    let forget = {
+        let (hub, bound) = (hub.clone(), bound.clone());
+        move |item: &gtk::ListItem| {
+            let info = bound.borrow_mut().remove(item);
+            if let Some(info) = info {
+                hub.remove(&info, item);
+            }
+        }
+    };
+    let (forget_old, hub) = (forget.clone(), hub.clone());
     factory.connect_bind(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
             return;
         };
+        forget_old(item);
         if let Some(info) = file_info(item) {
+            bound.borrow_mut().insert(item.clone(), info.clone());
+            hub.add(info.clone(), item.clone(), bind.clone());
             bind(item, &info);
         }
     });
-
-    let hub = hub.clone();
+    let forget_unbound = forget.clone();
+    factory.connect_unbind(move |_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk::ListItem>() {
+            forget_unbound(item);
+        }
+    });
     factory.connect_teardown(move |_, obj| {
-        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        if let Some(id) = handlers.borrow_mut().remove(item) {
-            hub.signal.disconnect(id);
+        if let Some(item) = obj.downcast_ref::<gtk::ListItem>() {
+            forget(item);
         }
     });
     factory
@@ -798,8 +835,8 @@ fn name_factory(
                 show_clip_badge(&badge, clip);
             }
             if let Some(star) = row.last_child().and_downcast::<gtk::Image>() {
-                let starred =
-                    model::item_file(info).is_some_and(|f| crate::places::is_starred(&f.uri()));
+                let starred = crate::places::any_starred()
+                    && model::item_file(info).is_some_and(|f| crate::places::is_starred(&f.uri()));
                 star.set_visible(starred);
             }
         },
@@ -832,7 +869,8 @@ fn grid_factory(
     let factory = live_factory(
         hub,
         move |item| {
-            let cell = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let cell = gtk::Box::new(gtk::Orientation::Vertical, super::tile::SPACING);
+            cell.set_layout_manager(Some(super::tile::TileLayout::new()));
             cell.add_css_class(GRID_CELL);
             cell.set_margin_top(6);
             cell.set_margin_bottom(6);
@@ -845,7 +883,13 @@ fn grid_factory(
                 .ellipsize(pango::EllipsizeMode::End)
                 .width_chars(1)
                 .max_width_chars(1)
+                .has_tooltip(true)
                 .build();
+            // The full name; made only when asked for.
+            label.connect_query_tooltip(|label, _, _, _, tooltip| {
+                tooltip.set_text(Some(&label.text()));
+                true
+            });
             // The icon, with scissors or a copy sign in its corner while
             // on the clipboard.
             let icon_box = gtk::Overlay::new();
@@ -896,7 +940,6 @@ fn grid_factory(
             if let Some(label) = cell.last_child().and_downcast::<gtk::Label>() {
                 let name = info.display_name();
                 label.set_text(&name);
-                label.set_tooltip_text(Some(&name));
                 label.set_opacity(clip_opacity(clip));
             }
         },
@@ -987,7 +1030,11 @@ fn set_icon(icon: &gtk::Image, info: &gio::FileInfo, looks: &Looks, px: i32, det
         let peek: Option<Rc<Peek>> = (detailed && thumb.is_none())
             .then(|| looks.peeks.get(info))
             .flatten();
-        icon.set_css_classes(&[]);
+        // (ZYFT's drawings use no style classes; setting even none again
+        // makes GTK work out the style anew.)
+        if !icon.css_classes().is_empty() {
+            icon.set_css_classes(&[]);
+        }
         crate::art::show(icon, info, thumb, peek);
         return;
     }

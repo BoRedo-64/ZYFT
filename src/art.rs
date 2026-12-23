@@ -411,13 +411,61 @@ pub fn set_open_in(widget: &gtk::Widget, open: bool) {
     }
 }
 
+/// The user's Projects folder: known to GLib since 2.90, but not yet to the
+/// bindings.
+fn projects_dir() -> Option<std::path::PathBuf> {
+    use glib::translate::from_glib_none;
+    const G_USER_DIRECTORY_PROJECTS: glib::ffi::GUserDirectory = 8;
+    if glib::check_version(2, 90, 0).is_some() {
+        return None;
+    }
+    // SAFETY: the value is valid from GLib 2.90 on, checked above; the
+    // string returned (or null) stays GLib's and is copied here.
+    unsafe { from_glib_none(glib::ffi::g_get_user_special_dir(G_USER_DIRECTORY_PROJECTS)) }
+}
+
+/// The symbolic icon of the home folder and the user's folders (Documents,
+/// Music...), the same names GIO gives them.
+fn special_folder(path: &std::path::Path) -> Option<&'static str> {
+    use glib::UserDirectory as D;
+    thread_local! {
+        static FOLDERS: Vec<(std::path::PathBuf, &'static str)> = {
+            let special = [
+                (D::Desktop, "user-desktop-symbolic"),
+                (D::Documents, "folder-documents-symbolic"),
+                (D::Downloads, "folder-download-symbolic"),
+                (D::Music, "folder-music-symbolic"),
+                (D::Pictures, "folder-pictures-symbolic"),
+                (D::PublicShare, "folder-publicshare-symbolic"),
+                (D::Templates, "folder-templates-symbolic"),
+                (D::Videos, "folder-videos-symbolic"),
+            ];
+            let projects = projects_dir().map(|dir| (dir, "folder-projects-symbolic"));
+            // Home first: a folder set to the home folder itself is home.
+            std::iter::once((glib::home_dir(), "user-home-symbolic"))
+                .chain(
+                    special
+                        .into_iter()
+                        .filter_map(|(d, icon)| Some((glib::user_special_dir(d)?, icon))),
+                )
+                .chain(projects)
+                .collect()
+        };
+    }
+    FOLDERS.with(|f| f.iter().find(|(p, _)| p == path).map(|(_, icon)| *icon))
+}
+
 /// The sign on a special folder (Documents, Music, Home...): the icon
 /// theme's symbolic icon for it. Plain folders have none.
 fn emblem(info: &gio::FileInfo, scale: i32) -> Option<gtk::IconPaintable> {
-    let icon = info
+    let mut name = match info
         .attribute_object("standard::symbolic-icon")
-        .and_downcast::<gio::ThemedIcon>()?;
-    let mut name = icon.names().first()?.to_string();
+        .and_downcast::<gio::ThemedIcon>()
+    {
+        Some(icon) => icon.names().first()?.to_string(),
+        // Listed without icons: only the user's own folders have a sign.
+        None => special_folder(&crate::view::model::item_file(info)?.path()?)?.to_owned(),
+    };
     if name == "user-desktop-symbolic" {
         // Often drawn as a folder: no use on a folder.
         name = "computer-symbolic".to_owned();
@@ -485,11 +533,10 @@ impl Scene<'_> {
         let (iw, ih) = (tw * k, th * k);
         self.s
             .push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, r as f32));
-        self.s.append_scaled_texture(
-            t,
-            gsk::ScalingFilter::Trilinear,
-            &rect(x + (w - iw) / 2.0, y + (h - ih) / 2.0, iw, ih),
-        );
+        // Not `append_scaled_texture`: inside a scaled drawing GTK does that
+        // through an extra image, for every picture in every frame.
+        self.s
+            .append_texture(t, &rect(x + (w - iw) / 2.0, y + (h - ih) / 2.0, iw, ih));
         self.s.pop();
     }
 
@@ -589,7 +636,10 @@ impl Scene<'_> {
             const MOVES: [(f64, f64); 3] = [(13.0, -9.0), (9.0, 8.0), (4.0, -1.0)];
             let n = peek.sheets.len().min(3);
             let (x, w, h) = (15.0, 66.0, 48.0);
-            for (sheet, (rise, turn)) in peek.sheets.iter().zip(&MOVES[3 - n..]) {
+            // The hidden ones are not drawn at all: most folders are closed.
+            let hidden = if open > 0.0 { 0 } else { n.saturating_sub(1) };
+            let sheets = peek.sheets.iter().zip(&MOVES[3 - n..]).skip(hidden);
+            for (sheet, (rise, turn)) in sheets {
                 let y = 27.0 - rise * open;
                 self.about(48.0, y + h, turn * open, 1.0, 1.0, || match &sheet.thumb {
                     Some(t) => self.cover(t, x, y, w, h, 5.0),

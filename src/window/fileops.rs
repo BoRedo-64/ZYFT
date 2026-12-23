@@ -382,11 +382,15 @@ impl ZyftWindow {
 
         let location = self.location.borrow().clone();
         let local = location.path().is_some();
+        // Runs on every selection change, possibly with every file of a
+        // huge folder: each question below is asked as cheaply as it can.
+        let item_files: Vec<gio::File> =
+            infos.iter().map(|i| model::file_of(i, &location)).collect();
         // Items can be real files even where the folder is not (Recent,
         // Starred, search results).
-        let items_local = infos
+        let items_local = item_files
             .iter()
-            .all(|i| model::file_of(i, &location).path().is_some());
+            .all(|f| f.is_native() || f.path().is_some());
         let any = !infos.is_empty();
         let set = |name: &str, on: bool| {
             if let Some(a) = self.ops.action(name) {
@@ -411,34 +415,35 @@ impl ZyftWindow {
         {
             a.set_enabled(local && !searching);
         }
-        self.update_extra_actions(&infos);
+        self.update_extra_actions(&infos, items_local);
         let in_trash = is_trash_root(&location);
         set("restore", in_trash && any);
         set("delete-permanently", in_trash && any);
         // Batch rename and compress work on names in the current folder:
         // not for items inside an expanded subfolder.
-        let all_here = infos.iter().all(|i| {
-            model::file_of(i, &location)
-                .parent()
-                .is_some_and(|p| p.equal(&location))
-        });
+        let all_here = local
+            && !searching
+            && (!self.model.has_expanded()
+                || item_files
+                    .iter()
+                    .all(|f| f.parent().is_some_and(|p| p.equal(&location))));
         set(
             "rename",
-            (infos.len() == 1 && items_local)
-                || (infos.len() > 1 && local && all_here && !self.model.is_searching()),
+            (infos.len() == 1 && items_local) || (infos.len() > 1 && all_here),
         );
         set("trash", any && items_local);
-        let starred: Vec<bool> = infos
-            .iter()
-            .map(|i| places::is_starred(&model::file_of(i, &location).uri()))
-            .collect();
-        set("star", any && items_local && starred.iter().any(|s| !s));
-        set("unstar", starred.iter().any(|s| *s));
+        let starred = if places::any_starred() {
+            item_files
+                .iter()
+                .filter(|f| places::is_starred(&f.uri()))
+                .count()
+        } else {
+            0
+        };
+        set("star", items_local && starred < item_files.len());
+        set("unstar", starred > 0);
         set("bookmark", true);
-        set(
-            "compress",
-            any && local && all_here && !self.model.is_searching(),
-        );
+        set("compress", any && all_here);
         set(
             "extract-here",
             items_local && Self::selection_is_archives(&infos),
@@ -554,7 +559,7 @@ impl ZyftWindow {
                 let file = dir.child(name);
                 if let Ok(info) = file
                     .query_info_future(
-                        model::LIST_ATTRIBUTES,
+                        &model::list_attributes(&file),
                         gio::FileQueryInfoFlags::NONE,
                         glib::Priority::DEFAULT,
                     )

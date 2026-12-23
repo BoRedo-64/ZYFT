@@ -19,10 +19,64 @@ use gtk::{gio, glib};
 /// Only what the view needs. No `standard::content-type`, which can sniff
 /// file contents; `standard::icon` and `standard::fast-content-type` use the
 /// fast, name-based guess.
-pub const LIST_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
+const LIST_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
 standard::icon,standard::symbolic-icon,standard::fast-content-type,standard::size,standard::is-hidden,\
 standard::is-backup,standard::target-uri,time::modified,time::access,time::created,\
 owner::user,owner::group,unix::mode";
+
+/// Attributes to list `dir` with. ZYFT's own icons need no icon from GIO,
+/// which would make two objects for every file; only places that are not
+/// folders on this computer (Trash, network) tell their icon that way.
+pub fn list_attributes(dir: &gio::File) -> String {
+    if crate::theme::icons() == crate::theme::Icons::Prism && dir.is_native() {
+        LIST_ATTRIBUTES.replace("standard::icon,standard::symbolic-icon,", "")
+    } else {
+        LIST_ATTRIBUTES.to_owned()
+    }
+}
+
+/// Leaves out hidden files. GTK finds the n-th item that passes a filter by
+/// counting through a bitmap, for every row it adds, which was a third of
+/// the time to open a very big folder. So the filter is only put in place
+/// once there is a hidden file to leave out; most folders have none.
+#[derive(Clone)]
+struct HiddenFilter {
+    filtered: gtk::FilterListModel,
+    /// Always in use for the contents of expanded folders.
+    filter: gtk::CustomFilter,
+    show: Rc<Cell<bool>>,
+}
+
+impl HiddenFilter {
+    /// Call before adding `infos` to the filtered items.
+    fn expect(&self, infos: &[gio::FileInfo]) {
+        if !self.show.get() && self.filtered.filter().is_none() && infos.iter().any(is_hidden) {
+            self.filtered.set_filter(Some(&self.filter));
+        }
+    }
+
+    /// Call when there are no items left.
+    fn reset(&self) {
+        self.filtered.set_filter(None::<&gtk::Filter>);
+    }
+
+    fn set_show(&self, show: bool) {
+        if self.show.replace(show) == show {
+            return;
+        }
+        if show {
+            self.reset();
+            self.filter.changed(gtk::FilterChange::LessStrict);
+        } else {
+            self.filter.changed(gtk::FilterChange::MoreStrict);
+            self.filtered.set_filter(Some(&self.filter));
+        }
+    }
+
+    fn shows(&self, info: &gio::FileInfo) -> bool {
+        self.show.get() || !is_hidden(info)
+    }
+}
 
 pub struct FileModel {
     /// Lists the folder (async, in batches). Its items are copied into
@@ -33,8 +87,7 @@ pub struct FileModel {
     results: gio::ListStore,
     searching: Rc<Cell<bool>>,
     pub filtered: gtk::FilterListModel,
-    filter: gtk::CustomFilter,
-    show_hidden: Rc<Cell<bool>>,
+    hidden: HiddenFilter,
     /// The folder's items (or search results), filtered and sorted.
     pub sort_model: gtk::SortListModel,
     /// What the views show, in view order: `sort_model`, with the contents
@@ -69,8 +122,13 @@ impl FileModel {
                     .downcast_ref::<gio::FileInfo>()
                     .is_some_and(|i| !is_hidden(i))
         });
-        let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
+        let filtered = gtk::FilterListModel::new(Some(store.clone()), None::<gtk::Filter>);
         filtered.set_incremental(true);
+        let hidden = HiddenFilter {
+            filtered: filtered.clone(),
+            filter: filter.clone(),
+            show: show_hidden,
+        };
 
         let sorter = gtk::MultiSorter::new();
         sorter.append(folders_first_sorter());
@@ -92,8 +150,9 @@ impl FileModel {
             if !can.get() || in_search.get() || !is_dir(info) {
                 return None;
             }
-            item_file(info)?.path()?;
-            let list = gtk::DirectoryList::new(Some(LIST_ATTRIBUTES), None::<&gio::File>);
+            let file = item_file(info)?;
+            file.path()?;
+            let list = gtk::DirectoryList::new(Some(&list_attributes(&file)), None::<&gio::File>);
             let filtered = gtk::FilterListModel::new(Some(list), Some(child_filter.clone()));
             let sorted = gtk::SortListModel::new(Some(filtered), Some(sorter.clone()));
             Some(sorted.upcast())
@@ -105,6 +164,7 @@ impl FileModel {
         let mirroring = Rc::new(Cell::new(false));
         {
             let (store, index, mirroring) = (store.clone(), index.clone(), mirroring.clone());
+            let hidden = hidden.clone();
             loader.connect_items_changed(move |loader, pos, removed, added| {
                 if !mirroring.get() {
                     return;
@@ -118,6 +178,7 @@ impl FileModel {
                 let new: Vec<gio::FileInfo> = (pos..pos + added)
                     .filter_map(|i| loader.item(i).and_downcast::<gio::FileInfo>())
                     .collect();
+                hidden.expect(&new);
                 store.splice(pos, removed.min(store.n_items().saturating_sub(pos)), &new);
                 for info in new {
                     index.insert(info.name(), info);
@@ -131,8 +192,7 @@ impl FileModel {
             results: gio::ListStore::new::<gio::FileInfo>(),
             searching,
             filtered,
-            filter,
-            show_hidden,
+            hidden,
             sort_model,
             sorted,
             expandable,
@@ -189,7 +249,11 @@ impl FileModel {
         self.loader.set_file(None::<&gio::File>);
         self.store.remove_all();
         self.index.borrow_mut().clear();
+        if self.results.n_items() == 0 {
+            self.hidden.reset();
+        }
         self.mirroring.set(true);
+        self.loader.set_attributes(Some(&list_attributes(dir)));
         self.loader.set_file(Some(dir));
     }
 
@@ -216,6 +280,7 @@ impl FileModel {
     }
 
     pub fn add_results(&self, infos: &[gio::FileInfo]) {
+        self.hidden.expect(infos);
         self.results.splice(self.results.n_items(), 0, infos);
     }
 
@@ -238,19 +303,33 @@ impl FileModel {
     }
 
     pub fn show_hidden(&self) -> bool {
-        self.show_hidden.get()
+        self.hidden.show.get()
     }
 
     /// Shows or hides hidden and backup files (re-filters incrementally).
     pub fn set_show_hidden(&self, show: bool) {
-        if self.show_hidden.replace(show) == show {
-            return;
-        }
-        self.filter.changed(if show {
-            gtk::FilterChange::LessStrict
+        self.hidden.set_show(show);
+    }
+
+    /// True while a folder is expanded in place (and has items in it).
+    pub fn has_expanded(&self) -> bool {
+        self.sorted.n_items() != self.sort_model.n_items()
+    }
+
+    /// Runs `f` on every item of the folder (or search result) that is not
+    /// left out, in no particular order. Much cheaper than going through
+    /// the sorted list.
+    pub fn for_each(&self, mut f: impl FnMut(&gio::FileInfo)) {
+        let all = if self.searching.get() {
+            &self.results
         } else {
-            gtk::FilterChange::MoreStrict
-        });
+            &self.store
+        };
+        for info in all.iter::<gio::FileInfo>().flatten() {
+            if self.hidden.shows(&info) {
+                f(&info);
+            }
+        }
     }
 
     pub fn is_loading(&self) -> bool {
@@ -297,6 +376,7 @@ impl FileModel {
             index.insert(info.name(), info.clone());
         }
         drop(index);
+        self.hidden.expect(&new);
         self.store.splice(self.store.n_items(), 0, &new);
     }
 
@@ -388,12 +468,16 @@ impl FileModel {
         self.loader.set_file(None::<&gio::File>);
         self.store.remove_all();
         self.index.borrow_mut().clear();
+        if self.results.n_items() == 0 {
+            self.hidden.reset();
+        }
     }
 
     /// Shows `infos` as the items of a view that is not a folder (Recent).
     /// Its items can share a name, so they are told apart by their file.
     pub fn set_view_items(&self, infos: &[gio::FileInfo]) {
         self.clear();
+        self.hidden.expect(infos);
         self.store.splice(0, 0, infos);
     }
 
@@ -451,6 +535,7 @@ impl FileModel {
             .into_iter()
             .filter_map(|u| fresh_by_uri.remove(&u))
             .collect();
+        self.hidden.expect(&added);
         self.store.splice(self.store.n_items(), 0, &added);
         updated
     }
@@ -472,7 +557,24 @@ fn folders_first_sorter() -> gtk::CustomSorter {
 }
 
 fn by_name(a: &gio::FileInfo, b: &gio::FileInfo) -> Ordering {
-    natural_cmp(&a.display_name(), &b.display_name())
+    with_display_name(a, |a| with_display_name(b, |b| natural_cmp(a, b)))
+}
+
+/// Runs `f` on the item's display name without copying it: sorting a big
+/// folder reads names over a million times.
+fn with_display_name<T>(info: &gio::FileInfo, f: impl FnOnce(&str) -> T) -> T {
+    use glib::translate::ToGlibPtr;
+    // SAFETY: the string belongs to `info`, which outlives the call and is
+    // not changed by `f` (it only gets the text); GIO returns valid UTF-8
+    // here, and anything else is replaced below instead of trusted.
+    let name = unsafe {
+        let ptr = gio::ffi::g_file_info_get_display_name(info.to_glib_none().0);
+        if ptr.is_null() {
+            return f("");
+        }
+        std::ffi::CStr::from_ptr(ptr)
+    };
+    f(&name.to_string_lossy())
 }
 
 pub fn name_sorter() -> gtk::CustomSorter {

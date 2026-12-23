@@ -643,7 +643,7 @@ impl ZyftWindow {
                 let file = gio::File::for_uri(&uri);
                 let Ok(info) = file
                     .query_info_future(
-                        model::LIST_ATTRIBUTES,
+                        &model::list_attributes(&file),
                         gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
                         glib::Priority::DEFAULT,
                     )
@@ -819,7 +819,7 @@ impl ZyftWindow {
                 let file = location.child(&name);
                 let result = file
                     .query_info_future(
-                        model::LIST_ATTRIBUTES,
+                        &model::list_attributes(&file),
                         gio::FileQueryInfoFlags::NONE,
                         glib::Priority::LOW,
                     )
@@ -1030,6 +1030,8 @@ impl ZyftWindow {
         let weak = Rc::downgrade(self);
         self.list.add_view_controller(move || {
             let keys = gtk::EventControllerKey::new();
+            // Before the list itself, which takes Left and Right too.
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
             let weak = weak.clone();
             keys.connect_key_pressed(move |_, key, _, state| {
                 let Some(this) = weak.upgrade() else {
@@ -1049,6 +1051,10 @@ impl ZyftWindow {
                     return glib::Propagation::Proceed;
                 }
                 let focus = GtkWindowExt::focus(&this.window);
+                // Typing a new name: the arrows move in the text.
+                if focus.as_ref().is_some_and(|w| w.is::<gtk::Editable>()) {
+                    return glib::Propagation::Proceed;
+                }
                 let Some(row) = this
                     .list
                     .cursor_position(focus)

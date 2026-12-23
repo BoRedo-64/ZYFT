@@ -110,11 +110,9 @@ impl ZyftWindow {
     }
 
     /// Enables the extra actions for the current selection.
-    pub(super) fn update_extra_actions(&self, infos: &[gio::FileInfo]) {
+    pub(super) fn update_extra_actions(&self, infos: &[gio::FileInfo], items_local: bool) {
         let location = self.location.borrow().clone();
-        let dir = location.clone();
-        let files: Vec<gio::File> = infos.iter().map(|i| model::file_of(i, &dir)).collect();
-        let all_local = !files.is_empty() && files.iter().all(|f| f.path().is_some());
+        let all_local = !infos.is_empty() && items_local;
         let one = infos.len() == 1;
         let in_view = self.model.is_searching()
             || location.uri() == crate::sidebar::STARRED_URI

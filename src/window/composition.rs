@@ -108,20 +108,15 @@ impl ZyftWindow {
         while let Some(child) = bar.first_child() {
             bar.remove(&child);
         }
-        let items = &self.model.sort_model;
-        let n = items.n_items();
+        let n = self.model.sort_model.n_items();
         if !crate::theme::active() || self.model.is_loading() || n == 0 || n > MAX_ITEMS {
             bar.set_visible(false);
             return;
         }
         let started = std::time::Instant::now();
-        let kinds = (0..n).filter_map(|i| {
-            items
-                .item(i)
-                .and_downcast::<gio::FileInfo>()
-                .map(|info| Kind::of_info(&info))
-        });
-        let counts = count_kinds(kinds);
+        let mut kinds = Vec::with_capacity(n as usize);
+        self.model.for_each(|info| kinds.push(Kind::of_info(info)));
+        let counts = count_kinds(kinds.into_iter());
         for ((kind, count), width) in counts.iter().zip(widths(&counts, BAR_WIDTH)) {
             let seg = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             seg.add_css_class("zy-seg");
