@@ -8,11 +8,21 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
+### Changed
+
+- Very big folders are much lighter: 50,000 files take about half the memory
+  in the icon view and a quarter of the work to open, refresh or go back to.
+- Less work to open and scroll normal folders in the icon view.
+
 ### Fixed
 
 - No green outline around the view or the sidebar while dragging files:
   only the folder or place under the pointer is marked, in the theme's
   accent.
+- Right and Left expand and collapse the folder at the cursor in the list view
+  again.
 
 ## [0.5.0] - 2026-12-23
 
@@ -238,7 +248,8 @@ First public release.
   folder composition bar.
 - Resident daemon (`zyft --daemon`) for instant windows; `--version`.
 
-[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/BoRedo-64/ZYFT/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/BoRedo-64/ZYFT/compare/v0.3.0...v0.3.1
