@@ -341,7 +341,12 @@ fn ensure_css() {
     };
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
-        "columnview > listview > row.zyft-drop-row, gridview > child.zyft-drop-row { \
+        // GTK outlines everything that takes drops (the whole view, the
+        // sidebar) in green: only the place under the pointer is marked.
+        ":drop(active) { box-shadow: none; border-color: transparent; }\n\
+         .zyft-sidebar row:drop(active) { \
+           color: inherit; background: alpha(@theme_selected_bg_color, 0.35); }\n\
+         columnview > listview > row.zyft-drop-row, gridview > child.zyft-drop-row { \
            background: alpha(@theme_selected_bg_color, 0.25); \
            box-shadow: inset 0 0 0 2px @theme_selected_bg_color; }\n\
          .zyft-drop-hint { padding: 8px 16px; border-radius: 999px; \

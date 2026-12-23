@@ -8,6 +8,12 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Fixed
+
+- No green outline around the view or the sidebar while dragging files:
+  only the folder or place under the pointer is marked, in the theme's
+  accent.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added
