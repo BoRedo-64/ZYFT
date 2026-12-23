@@ -26,6 +26,11 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// Stops the current animation where it is.
+    pub fn stop(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
     /// Calls `step` with the eased progress (0..=1) on every frame for
     /// `ms` milliseconds; the last call is always with 1.0.
     pub fn run(&self, widget: &impl IsA<gtk::Widget>, ms: u32, step: impl Fn(f64) + 'static) {

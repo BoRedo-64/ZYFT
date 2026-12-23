@@ -234,6 +234,16 @@ pub fn large_blocking(uri: &str, path: &Path, mtime: u64, mime: &str) -> Option<
     load_or_make(&key, path, mime).ok()
 }
 
+/// The same, 128 px.
+pub fn normal_blocking(uri: &str, path: &Path, mtime: u64, mime: &str) -> Option<gdk::Texture> {
+    let key = Key {
+        uri: uri.to_owned(),
+        mtime,
+        class: Class::Normal,
+    };
+    load_or_make(&key, path, mime).ok()
+}
+
 fn load_or_make(key: &Key, path: &Path, mime: &str) -> Result<gdk::Texture, String> {
     let cached = cache_path(key);
     if let Ok(bytes) = std::fs::read(&cached) {

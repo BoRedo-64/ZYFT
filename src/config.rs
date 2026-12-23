@@ -33,7 +33,7 @@ pub struct Config {
     pub grid_zoom: Option<u8>,
     /// Optional list columns shown: `columns = "type,owner"`.
     pub columns: Option<Vec<String>>,
-    /// Look: `theme = "omarchy" | "system"`, `glass`, `icons = "line" | "color"`.
+    /// Look: `theme = "omarchy" | "system"`, `glass`, `icons = "prism" | "line" | "color"`.
     pub look: crate::theme::Settings,
 }
 
@@ -287,11 +287,11 @@ fn parse_with_home(text: &str, home: &std::path::Path) -> (Config, Vec<String>) 
                 )),
             },
             "icons" => match parse_value(raw) {
-                Value::Str(s) if s == "line" || s == "color" => {
-                    config.look.line_icons = s == "line";
+                Value::Str(s) if crate::theme::Icons::parse(&s).is_some() => {
+                    config.look.icons = crate::theme::Icons::parse(&s).unwrap_or_default();
                 }
                 _ => warnings.push(format!(
-                    "line {}: icons must be \"line\" or \"color\", got {raw}",
+                    "line {}: icons must be \"prism\", \"line\" or \"color\", got {raw}",
                     n + 1
                 )),
             },
@@ -507,9 +507,9 @@ mod tests {
     fn parses_look() {
         let (c, w) = parse("theme = \"system\"\nglass = false\nicons = \"color\"\n");
         assert!(w.is_empty());
-        assert!(!c.look.omarchy && !c.look.glass && !c.look.line_icons);
+        assert!(!c.look.omarchy && !c.look.glass && c.look.icons == crate::theme::Icons::Color);
         let d = parse("").0.look;
-        assert!(d.omarchy && d.glass && d.line_icons);
+        assert!(d.omarchy && d.glass && d.icons == crate::theme::Icons::Prism);
         assert_eq!(parse("theme = \"neon\"").1.len(), 1);
     }
 

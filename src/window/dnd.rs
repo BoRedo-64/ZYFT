@@ -248,9 +248,11 @@ impl DropHint {
         }
         if let Some(old) = old {
             old.remove_css_class("zyft-drop-row");
+            crate::art::set_open_in(&old, false);
         }
         if let Some(row) = &row {
             row.add_css_class("zyft-drop-row");
+            crate::art::set_open_in(row, true);
         }
         self.row.replace(row.map(|r| r.downgrade()));
     }

@@ -64,7 +64,17 @@ impl EmptyState {
     }
 
     fn show(&self, icon: &str, title: &str, hint: &str) {
-        self.icon.set_icon_name(Some(icon));
+        let art =
+            icon == "folder-open-symbolic" && crate::theme::icons() == crate::theme::Icons::Prism;
+        if art {
+            self.icon.add_css_class("zyft-empty-art");
+            self.icon.set_pixel_size(120);
+            crate::art::show_empty_folder(&self.icon);
+        } else {
+            self.icon.remove_css_class("zyft-empty-art");
+            self.icon.set_pixel_size(72);
+            self.icon.set_icon_name(Some(icon));
+        }
         self.title.set_text(title);
         self.hint.set_text(hint);
         self.hint.set_visible(!hint.is_empty());

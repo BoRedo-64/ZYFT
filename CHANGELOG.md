@@ -8,6 +8,25 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+### Added
+
+- New look for files and folders ("Prism"): flat, simple shapes drawn by
+  ZYFT in the theme's colors instead of enlarged line icons:
+  - Folders show a sheet of what is in them, carry a sign when special
+    (Documents, Music, a git repository...), and open under the pointer or
+    a dragged file to show up to three pictures or kinds of file.
+  - Code and text files show the shape of their own first lines, with the
+    extension below.
+  - Music is a record in its sleeve, with the album cover if it has one;
+    videos are frames with a play sign, archives zipped boxes, ISO files discs. They
+    move under the pointer in the icon view.
+  - Small flat versions of the same icons in the list and in Disk Stats.
+- `icons = "line"` in the config brings the line icons back.
+
+### Changed
+
+- Icons are a little bigger at most zoom levels of both views.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

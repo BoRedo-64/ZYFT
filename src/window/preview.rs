@@ -389,14 +389,20 @@ fn text_view(text: &str, truncated: bool) -> gtk::Widget {
         .upcast()
 }
 
-fn icon_with(icon: Option<gio::Icon>, text: &str) -> gtk::Widget {
+fn icon_with(info: &gio::FileInfo, text: &str) -> gtk::Widget {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 12);
     b.set_halign(gtk::Align::Center);
     b.set_valign(gtk::Align::Center);
     b.set_vexpand(true);
-    let image = match icon {
-        Some(i) => gtk::Image::from_gicon(&i),
-        None => gtk::Image::from_icon_name("text-x-generic"),
+    let image = if crate::theme::icons() == crate::theme::Icons::Prism {
+        let image = gtk::Image::new();
+        crate::art::show(&image, info, None, None);
+        image
+    } else {
+        match info.icon() {
+            Some(i) => gtk::Image::from_gicon(&i),
+            None => gtk::Image::from_icon_name("text-x-generic"),
+        }
     };
     image.set_pixel_size(128);
     b.append(&image);
@@ -425,7 +431,7 @@ async fn other(file: &gio::File, info: &gio::FileInfo) -> gtk::Widget {
             return picture(&t);
         }
     }
-    icon_with(info.icon(), &info.display_name())
+    icon_with(info, &info.display_name())
 }
 
 async fn folder(file: &gio::File, info: &gio::FileInfo) -> gtk::Widget {
@@ -459,5 +465,5 @@ async fn folder(file: &gio::File, info: &gio::FileInfo) -> gtk::Widget {
         count,
         if count == 1 { "" } else { "s" }
     );
-    icon_with(info.icon(), &text)
+    icon_with(info, &text)
 }

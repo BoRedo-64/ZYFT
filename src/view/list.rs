@@ -11,6 +11,8 @@ use gtk::{gio, glib, pango};
 
 use super::model;
 use crate::clipboard::Clip;
+use crate::peek::{Peek, Peeks};
+use crate::theme::Icons;
 use crate::thumbs::Thumbs;
 
 /// List icons smaller than this show the type icon, not a thumbnail.
@@ -42,10 +44,10 @@ impl ViewMode {
 }
 
 /// Zoom levels: icon size (and font scale / cell width) per step.
-const LIST_ICON: [i32; 5] = [16, 24, 32, 48, 64];
+const LIST_ICON: [i32; 5] = [20, 26, 34, 48, 64];
 const LIST_FONT: [f32; 5] = [1.0, 1.1, 1.2, 1.35, 1.5];
-const GRID_ICON: [i32; 5] = [48, 64, 96, 128, 192];
-const GRID_WIDTH: [i32; 5] = [96, 112, 136, 168, 232];
+const GRID_ICON: [i32; 5] = [56, 76, 100, 136, 192];
+const GRID_WIDTH: [i32; 5] = [100, 118, 142, 176, 232];
 pub const MAX_ZOOM: u8 = 4;
 pub const DEFAULT_LIST_ZOOM: u8 = 0;
 pub const DEFAULT_GRID_ZOOM: u8 = 1;
@@ -98,11 +100,11 @@ impl FileList {
         let tree: Tree = Rc::default();
         // Weak: the rows' handlers on the hub hold the thumbnails (through
         // their bind), so a strong hub here would keep both alive forever.
-        let thumbs = {
+        let announce = {
             let signal = hub.signal.downgrade();
             let changed = Rc::downgrade(&hub.changed);
             let all = Rc::downgrade(&hub.all);
-            Thumbs::new(move |info| {
+            move |info: &gio::FileInfo| {
                 if let (Some(signal), Some(changed), Some(all)) =
                     (signal.upgrade(), changed.upgrade(), all.upgrade())
                 {
@@ -113,13 +115,17 @@ impl FileList {
                     }
                     .announce(info);
                 }
-            })
+            }
+        };
+        let looks = Looks {
+            thumbs: Thumbs::new(announce.clone()),
+            peeks: Peeks::new(announce),
         };
         let drag_files: DragFiles = Rc::default();
 
         let name_col = gtk::ColumnViewColumn::builder()
             .title("Name")
-            .factory(&name_factory(&hub, &name_cells, &list_zoom, &thumbs, &tree))
+            .factory(&name_factory(&hub, &name_cells, &list_zoom, &looks, &tree))
             .sorter(&model::name_sorter())
             .expand(true)
             .resizable(true)
@@ -193,7 +199,7 @@ impl FileList {
             .build();
 
         let grid_view = gtk::GridView::builder()
-            .factory(&grid_factory(&hub, &name_cells, &grid_zoom, &thumbs))
+            .factory(&grid_factory(&hub, &name_cells, &grid_zoom, &looks))
             .max_columns(64)
             .enable_rubberband(true)
             .build();
@@ -696,7 +702,7 @@ fn name_factory(
     hub: &RowRefreshHub,
     cells: &NameCells,
     zoom: &Rc<Cell<u8>>,
-    thumbs: &Rc<Thumbs>,
+    looks: &Looks,
     tree: &Tree,
 ) -> gtk::SignalListItemFactory {
     let register = cells.clone();
@@ -736,7 +742,7 @@ fn name_factory(
         })
     };
     let on_move = attach.clone();
-    let (bind_zoom, thumbs) = (zoom.clone(), thumbs.clone());
+    let (bind_zoom, looks) = (zoom.clone(), looks.clone());
     let zoom = zoom.clone();
     let factory = live_factory(
         hub,
@@ -778,10 +784,7 @@ fn name_factory(
             };
             if let Some(icon) = row.first_child().and_downcast::<gtk::Image>() {
                 let px = LIST_ICON[usize::from(bind_zoom.get())];
-                let thumb = (px >= LIST_THUMB_MIN)
-                    .then(|| thumbs.get(info, px))
-                    .flatten();
-                set_icon(&icon, info, thumb);
+                set_icon(&icon, info, &looks, px, px >= LIST_THUMB_MIN);
             }
             let clip = clip_state(info);
             let label = row.first_child().and_then(|i| i.next_sibling());
@@ -821,10 +824,10 @@ fn grid_factory(
     hub: &RowRefreshHub,
     cells: &NameCells,
     zoom: &Rc<Cell<u8>>,
-    thumbs: &Rc<Thumbs>,
+    looks: &Looks,
 ) -> gtk::SignalListItemFactory {
     let register = cells.clone();
-    let (bind_zoom, thumbs) = (zoom.clone(), thumbs.clone());
+    let (bind_zoom, looks) = (zoom.clone(), looks.clone());
     let zoom = zoom.clone();
     let factory = live_factory(
         hub,
@@ -857,6 +860,20 @@ fn grid_factory(
             icon.set_pixel_size(GRID_ICON[level]);
             cell.set_width_request(GRID_WIDTH[level]);
             item.set_child(Some(&cell));
+            // Folders open and records spin under the pointer.
+            let hover = gtk::EventControllerMotion::new();
+            let (on, off) = (icon.downgrade(), icon.downgrade());
+            hover.connect_enter(move |_, _, _| {
+                if let Some(icon) = on.upgrade() {
+                    crate::art::set_open(&icon, true);
+                }
+            });
+            hover.connect_leave(move |_| {
+                if let Some(icon) = off.upgrade() {
+                    crate::art::set_open(&icon, false);
+                }
+            });
+            cell.add_controller(hover);
             register
                 .borrow_mut()
                 .insert(cell.upcast(), item.downgrade());
@@ -866,7 +883,7 @@ fn grid_factory(
             let clip = clip_state(info);
             if let Some(icon) = cell_icon(&cell) {
                 let px = GRID_ICON[usize::from(bind_zoom.get())];
-                set_icon(&icon, info, thumbs.get(info, px));
+                set_icon(&icon, info, &looks, px, true);
                 icon.set_opacity(clip_opacity(clip));
             }
             if let Some(badge) = cell
@@ -953,15 +970,34 @@ fn name_cell(row: &gtk::Widget, cells: &NameCells) -> Option<(gtk::Widget, gtk::
     None
 }
 
-/// Shows the thumbnail if there is one, else the file type icon.
-fn set_icon(icon: &gtk::Image, info: &gio::FileInfo, thumb: Option<gtk::gdk::Texture>) {
+/// Where icons get what is in the files: thumbnails and peeks.
+#[derive(Clone)]
+struct Looks {
+    thumbs: Rc<Thumbs>,
+    peeks: Rc<Peeks>,
+}
+
+/// Shows ZYFT's drawing of the item; with other icon styles the thumbnail
+/// if there is one, else the file type icon. `detailed`: big enough to
+/// show what is in the file.
+fn set_icon(icon: &gtk::Image, info: &gio::FileInfo, looks: &Looks, px: i32, detailed: bool) {
+    let thumb = detailed.then(|| looks.thumbs.get(info, px)).flatten();
+    let style = crate::theme::icons();
+    if style == Icons::Prism {
+        let peek: Option<Rc<Peek>> = (detailed && thumb.is_none())
+            .then(|| looks.peeks.get(info))
+            .flatten();
+        icon.set_css_classes(&[]);
+        crate::art::show(icon, info, thumb, peek);
+        return;
+    }
     if let Some(texture) = thumb {
         icon.set_css_classes(&[]);
         icon.set_paintable(Some(&texture));
         return;
     }
     // Omarchy look: a line icon in the palette color of the item's kind.
-    if crate::theme::line_icons() {
+    if style == Icons::Line {
         let symbolic = info
             .attribute_object("standard::symbolic-icon")
             .and_downcast::<gio::Icon>();

@@ -511,8 +511,16 @@ impl StatsPanel {
                 let (ct, _) = gio::content_type_guess(Some(&*child.name.to_string_lossy()), None);
                 Kind::of(&ct, false)
             };
-            let icon = gtk::Image::from_icon_name(kind.icon_name().unwrap_or("folder-symbolic"));
-            icon.add_css_class(kind.css_class());
+            let icon = if crate::theme::icons() == crate::theme::Icons::Prism {
+                let icon = gtk::Image::builder().pixel_size(20).build();
+                crate::art::show_kind(&icon, &child.name.to_string_lossy(), kind);
+                icon
+            } else {
+                let name = kind.icon_name().unwrap_or("folder-symbolic");
+                let icon = gtk::Image::from_icon_name(name);
+                icon.add_css_class(kind.css_class());
+                icon
+            };
             row.append(&icon);
             let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
             col.set_hexpand(true);

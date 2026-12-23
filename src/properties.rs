@@ -173,7 +173,12 @@ async fn fill(
     match single {
         Some(info) => {
             title.set_text(&info.display_name());
-            if let Some(gicon) = info.icon() {
+            if crate::theme::icons() == crate::theme::Icons::Prism {
+                // By its real kind: these infos carry no quick guess.
+                let ct = info.content_type().unwrap_or_default();
+                let kind = crate::theme::Kind::of(&ct, is_dir(info));
+                crate::art::show_kind(icon, &info.display_name(), kind);
+            } else if let Some(gicon) = info.icon() {
                 icon.set_from_gicon(&gicon);
             }
             let ct = info.content_type().map(|s| s.to_string());

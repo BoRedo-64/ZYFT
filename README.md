@@ -20,7 +20,7 @@
 - **Fast and light**: opens about 2× faster than Nautilus and uses about 20%
   less RAM (see [Performance](#performance)); folders load in the
   background, so a folder of 50,000 files never freezes the UI.
-- **Follows your Omarchy theme live**: glass window, line icons colored by
+- **Follows your Omarchy theme live**: glass window, its own icons colored by
   file kind, and a bar showing what the folder is made of.
 - **Everything you use in Nautilus**: tabs, split view, search with filters,
   batch rename, archives, network shares, Trash, undo / redo for every file
@@ -303,17 +303,20 @@ On Omarchy, ZYFT takes its colors from the current theme
 within a moment when you switch themes (`omarchy-theme-set`, the theme
 menu), without a restart. Light themes work too.
 
-- **Tinted background**: never flat black. The background is one solid
-  color, your theme's background tinted with its accent made vivid (same
+- **Tinted background**: never flat black. The background is
+  your theme's background tinted with its accent made vivid (same
   hue, more saturation), so even muted themes get color.
 - **Glass**: the window follows Omarchy's window transparency (Opaque,
   Transparent or Glassy) live, see-through exactly like Nautilus and
   Folio. Dialogs stay opaque.
-- **The palette as a map**: every item gets a line icon in the color its
+- **The palette as a map**: every item is drawn by ZYFT in the color its
   kind has in your theme: folders in the accent, documents yellow, code
   cyan, images magenta, video red, audio green, archives orange, programs
-  bright green, anything else grey. Image thumbnails still show in the
-  icon view.
+  bright green, anything else grey.
+- **Icons with the files in them**: flat and simple, but folders show what they hold and open
+  under the pointer, code and text files show the shape of their first
+  lines, music sits in its album cover. `icons = "line"` has plain line
+  icons instead.
 - **Composition bar**: the status bar shows what the folder is made of, as
   a small bar in those colors, one segment per kind sized by count. Hover
   a segment for the count; click it to select every item of that kind
@@ -372,7 +375,7 @@ density = "comfortable"        # list row spacing: "comfortable" or "compact"; �
 columns = "type,owner"         # extra list columns; ☰ > Visible Columns
 theme = "omarchy"              # "omarchy" (default) or "system" (plain GTK)
 glass = true                   # follow Omarchy's window transparency (false: opaque)
-icons = "line"                 # "line" (colored by kind) or "color"
+icons = "prism"                # "prism" (ZYFT's own), "line" (colored by kind) or "color"
 ```
 
 Extra columns: `type`, `owner`, `group`, `permissions`, `accessed`,

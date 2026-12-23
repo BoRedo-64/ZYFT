@@ -238,6 +238,79 @@ impl Kind {
     }
 }
 
+/// How files and folders are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Icons {
+    /// ZYFT's own drawings (`art`), the default.
+    #[default]
+    Prism,
+    /// Line icons colored by kind.
+    Line,
+    /// The icon theme's full-color icons.
+    Color,
+}
+
+impl Icons {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "prism" => Some(Icons::Prism),
+            "line" => Some(Icons::Line),
+            "color" => Some(Icons::Color),
+            _ => None,
+        }
+    }
+}
+
+/// Red, green, blue from 0 to 1.
+pub type Rgb = [f64; 3];
+
+/// The palette as numbers, for drawing.
+#[derive(Debug, Clone, Copy)]
+pub struct Colors {
+    kinds: [Rgb; Kind::ALL.len()],
+    bg: Rgb,
+}
+
+impl Colors {
+    pub fn kind(&self, kind: Kind) -> Rgb {
+        let i = Kind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
+        self.kinds[i]
+    }
+
+    pub fn bg(&self) -> Rgb {
+        self.bg
+    }
+
+    fn of(p: &Palette) -> Self {
+        let get = |name: &str, fb: &[&str]| rgb(&p.get(name, fb));
+        let (fg, bg) = (get("foreground", &[]), get("background", &[]));
+        Colors {
+            kinds: Kind::ALL.map(|k| match k {
+                Kind::Folder => get("accent", &[]),
+                Kind::Image => get("magenta", &["accent"]),
+                Kind::Video => get("red", &["accent"]),
+                Kind::Audio => get("green", &["accent"]),
+                Kind::Archive => get("orange", &["yellow", "accent"]),
+                Kind::Code => get("cyan", &["blue", "accent"]),
+                Kind::Document => get("yellow", &["accent"]),
+                Kind::Program => get("bright_green", &["green", "accent"]),
+                Kind::Other => std::array::from_fn(|i| (fg[i] + bg[i]) / 2.0),
+            }),
+            bg,
+        }
+    }
+}
+
+/// `#rrggbb` as numbers.
+fn rgb(hex: &str) -> Rgb {
+    let h = hex.trim_start_matches('#');
+    std::array::from_fn(|i| {
+        h.get(2 * i..2 * i + 2)
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+            .map_or(0.0, |v| f64::from(v) / 255.0)
+    })
+}
+
 /// Theme settings from the ZYFT config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
@@ -245,8 +318,8 @@ pub struct Settings {
     pub omarchy: bool,
     /// See-through window (`glass`, default true).
     pub glass: bool,
-    /// Line icons colored by kind (`icons = "line"`, the default).
-    pub line_icons: bool,
+    /// How items are drawn (`icons`).
+    pub icons: Icons,
 }
 
 impl Default for Settings {
@@ -254,7 +327,7 @@ impl Default for Settings {
         Settings {
             omarchy: true,
             glass: true,
-            line_icons: true,
+            icons: Icons::Prism,
         }
     }
 }
@@ -577,7 +650,8 @@ window.zyft columnview > listview > row {
 }
 window.zyft columnview > listview > row:hover { background: alpha(@zy_fg, 0.05); }
 window.zyft columnview > listview > row:selected {
-  background: alpha(@zy_accent, 0.24); color: @zy_fg;
+  background: alpha(@zy_accent, 0.24);
+  color: @zy_fg;
 }
 window.zyft columnview > listview > row:selected:focus-within {
   background: alpha(@zy_accent, 0.30);
@@ -589,6 +663,7 @@ window.zyft gridview > child.zyft-drop-row {
 }
 .zyft-drop-hint { background: @zy_accent; color: @zy_bg; }
 .zyft-empty-icon { color: @zy_accent; opacity: 0.45; }
+.zyft-empty-icon.zyft-empty-art { opacity: 0.9; }
 
 /* Disk Stats panel. */
 .zyft-stats-panel > separator { background: alpha(@zy_fg, 0.06); }
@@ -623,8 +698,12 @@ window.zyft gridview > child {
   border-radius: 16px; padding: 6px; background: transparent;
   transition: background-color 140ms ease;
 }
-window.zyft gridview > child:hover { background: alpha(@zy_fg, 0.05); }
-window.zyft gridview > child:selected { background: alpha(@zy_accent, 0.24); color: @zy_fg; }
+window.zyft gridview > child:hover {
+  background: alpha(@zy_fg, 0.05);
+}
+window.zyft gridview > child:selected {
+  background: alpha(@zy_accent, 0.24); color: @zy_fg;
+}
 
 rubberband {
   background: alpha(@zy_accent, 0.14);
@@ -699,6 +778,7 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     static MONITOR: RefCell<Option<gio::FileMonitor>> = const { RefCell::new(None) };
+    static COLORS: Cell<Option<Colors>> = const { Cell::new(None) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
     static PALETTE: RefCell<Option<Palette>> = const { RefCell::new(None) };
     static TRANSPARENCY: Cell<Transparency> = const { Cell::new(Transparency::Transparent) };
@@ -710,9 +790,18 @@ pub fn active() -> bool {
     ACTIVE.with(Cell::get)
 }
 
-/// True when item icons should be colored line icons.
-pub fn line_icons() -> bool {
-    ACTIVE.with(Cell::get) && SETTINGS.with(Cell::get).line_icons
+/// How items are drawn now: without a palette, by the icon theme.
+pub fn icons() -> Icons {
+    if active() {
+        SETTINGS.with(Cell::get).icons
+    } else {
+        Icons::Color
+    }
+}
+
+/// The current palette, while the Omarchy look is on.
+pub fn colors() -> Option<Colors> {
+    COLORS.with(Cell::get)
 }
 
 /// Omarchy's "current" folder (the theme is `theme/` inside it).
@@ -770,6 +859,7 @@ fn apply(palette: &Palette) {
         .then(|| TRANSPARENCY.with(Cell::get));
     let css = css(palette, glass);
     PALETTE.with(|p| p.replace(Some(palette.clone())));
+    COLORS.with(|c| c.set(Some(Colors::of(palette))));
     PROVIDER.with(|cell| {
         let mut cell = cell.borrow_mut();
         let provider = cell.get_or_insert_with(|| {
@@ -787,6 +877,7 @@ fn apply(palette: &Palette) {
         provider.load_from_string(&css);
     });
     ACTIVE.with(|a| a.set(true));
+    crate::art::recolor();
 }
 
 /// Watches Omarchy's current-theme folder; `omarchy-theme-set` replaces

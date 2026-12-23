@@ -4,11 +4,13 @@
 //! command line handling and global keybindings.
 
 mod anim;
+mod art;
 mod clipboard;
 mod config;
 mod dialogs;
 mod history;
 mod open_with;
+mod peek;
 mod places;
 mod properties;
 mod recent;
