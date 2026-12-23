@@ -8,6 +8,8 @@ While the version is 0.x, minor releases may change behavior or config keys.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Added
 
 - New look for files and folders ("Prism"): flat, simple shapes drawn by
@@ -230,7 +232,8 @@ First public release.
   folder composition bar.
 - Resident daemon (`zyft --daemon`) for instant windows; `--version`.
 
-[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/BoRedo-64/ZYFT/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/BoRedo-64/ZYFT/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/BoRedo-64/ZYFT/compare/v0.2.2...v0.3.0
