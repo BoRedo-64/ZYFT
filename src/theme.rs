@@ -610,7 +610,8 @@ window.zyft paned.zyft-sidebar-paned > separator { background-position: left; }
 window.zyft separator { background: alpha(@zy_fg, 0.06); }
 
 /* Sidebar: quiet rows; hovered and current ones are tinted across its full
-   width, up to the divider. */
+   width, up to the divider. The space left of an icon is the same as the
+   one between it and its name (16px, in sidebar.rs). */
 .navigation-sidebar { background: transparent; padding: 4px 0; }
 .navigation-sidebar > row {
   border-radius: 0; margin: 1px 0; padding: 6px 16px;

@@ -16,6 +16,9 @@ use crate::places::{self, Device};
 /// Location of the Starred view (not a real GIO scheme).
 pub const STARRED_URI: &str = "starred:///";
 
+/// Added to the rows' spacing (8), so a name is as far from its icon as the
+/// icon is from the sidebar's edge (16, in theme.rs).
+const NAME_MARGIN: i32 = 8;
 /// Section of the entries pinned at the bottom (Trash).
 const BOTTOM: u8 = 3;
 /// Width of the sidebar: collapsed (icons only), and at least when expanded.
@@ -165,6 +168,7 @@ impl Sidebar {
         let toggle_label = gtk::Label::builder()
             .label("Collapse")
             .xalign(0.0)
+            .margin_start(NAME_MARGIN)
             .hexpand(true)
             .build();
         let toggle_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -499,6 +503,7 @@ impl Inner {
         let label = gtk::Label::builder()
             .label(&entry.label)
             .xalign(0.0)
+            .margin_start(NAME_MARGIN)
             .hexpand(true)
             .ellipsize(pango::EllipsizeMode::End)
             .build();
